@@ -48,11 +48,16 @@ Env:
   KEEP_WORK       If set to 1, don't delete WORK_DIR on exit.
   REGRESSION_MANIFEST  Path to manifest.json (default:
                   tests/regression/manifest.json).
+  REGRESSION_DIAGNOSTICS_DIR  Optional directory outside WORK_DIR for bounded
+                  command logs and a failed TTS roundtrip's generated WAV.
+  REGRESSION_KEEP_TTS_WAV  Set to 1 with the diagnostics directory to retain
+                  a successful roundtrip's WAV as an explicit manual control.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -63,6 +68,74 @@ from pathlib import Path
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_LOG_LIMIT = 512 * 1024
+_WAV_LIMIT = 32 * 1024 * 1024
+
+
+def _diagnostics_dir() -> Path | None:
+    value = os.environ.get("REGRESSION_DIAGNOSTICS_DIR")
+    if not value:
+        return None
+    path = Path(value).resolve()
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _bounded_output(value: str | bytes | None) -> dict:
+    data = value.encode("utf-8", errors="replace") if isinstance(value, str) else value or b""
+    text = data[-_LOG_LIMIT:].decode("utf-8", errors="replace")
+    encoded = text.encode("utf-8")
+    if len(encoded) > _LOG_LIMIT:
+        # Replacing malformed bytes can expand the tail by up to 3x. Trim the
+        # encoded suffix and drop only a partial codepoint at its new start.
+        text = encoded[-_LOG_LIMIT:].decode("utf-8", errors="ignore")
+    return {
+        "bytes": len(data),
+        "truncated": len(data) > _LOG_LIMIT or len(encoded) > _LOG_LIMIT,
+        "text": text,
+    }
+
+
+def _run_captured(argv: list[str], *, check: bool, timeout: int, label: str) -> subprocess.CompletedProcess:
+    """Run an unchanged CLI argv; persist bounded output when requested."""
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True, check=check, timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+        diag = _diagnostics_dir()
+        if diag is not None:
+            (diag / f"{label}.json").write_text(json.dumps({
+                "argv": argv,
+                "returncode": exc.returncode if isinstance(exc, subprocess.CalledProcessError) else None,
+                "timed_out": isinstance(exc, subprocess.TimeoutExpired),
+                "stdout": _bounded_output(exc.stdout),
+                "stderr": _bounded_output(exc.stderr),
+            }, indent=2) + "\n")
+        raise
+    diag = _diagnostics_dir()
+    if diag is not None:
+        (diag / f"{label}.json").write_text(json.dumps({
+            "argv": argv,
+            "returncode": proc.returncode,
+            "timed_out": False,
+            "stdout": _bounded_output(proc.stdout),
+            "stderr": _bounded_output(proc.stderr),
+        }, indent=2) + "\n")
+    return proc
+
+
+def _preserve_tts_wav(name: str, wav: Path) -> None:
+    """Keep only a small generated WAV, never model or downloaded input files."""
+    diag = _diagnostics_dir()
+    if diag is None or not wav.is_file():
+        return
+    size = wav.stat().st_size
+    if size > _WAV_LIMIT:
+        (diag / "wav-skipped.json").write_text(json.dumps({
+            "reason": "generated WAV exceeds diagnostics cap", "bytes": size,
+            "limit": _WAV_LIMIT,
+        }, indent=2) + "\n")
+        return
+    shutil.copyfile(wav, diag / f"tts_{name}.wav")
 
 
 def die(msg: str, code: int = 1) -> "NoReturn":
@@ -190,7 +263,8 @@ def strip_ai_disclaimer(transcript: str) -> str:
     return transcript
 
 
-def run_transcript(crispasr_bin: Path, gguf: Path, sample: Path, *, srt: bool = False) -> str:
+def run_transcript(crispasr_bin: Path, gguf: Path, sample: Path, *, srt: bool = False,
+                   label: str = "transcript", extra_args: list[str] | None = None) -> str:
     """Run `crispasr -m gguf -f sample`, return the transcript line.
 
     The CLI prints the transcript on its own line near the end, after
@@ -203,18 +277,17 @@ def run_transcript(crispasr_bin: Path, gguf: Path, sample: Path, *, srt: bool = 
         import tempfile
         with tempfile.TemporaryDirectory(prefix="regression-srt-", dir=gguf.parent) as temp:
             prefix = Path(temp) / "decoded"
-            subprocess.run([str(crispasr_bin), "-m", str(gguf), "-f", str(sample),
-                            "-osrt", "-of", str(prefix)], capture_output=True,
-                           text=True, check=True, timeout=600)
+            _run_captured([str(crispasr_bin), "-m", str(gguf), "-f", str(sample),
+                           "-osrt", "-of", str(prefix)],
+                          check=True, timeout=600, label=label)
             cues = prefix.with_suffix(".srt").read_text()
             return " ".join(line.strip() for line in cues.splitlines()
                             if line.strip() and not line.strip().isdigit() and "-->" not in line)
-    proc = subprocess.run(
-        [str(crispasr_bin), "-m", str(gguf), "-f", str(sample)],
-        capture_output=True,
-        text=True,
+    proc = _run_captured(
+        [str(crispasr_bin), "-m", str(gguf), "-f", str(sample)] + list(extra_args or []),
         check=True,
         timeout=600,
+        label=label,
     )
     # The transcript is on stdout; status lines go to stderr. Take stdout's
     # last non-empty line as the transcript (the CLI prints a single text
@@ -235,6 +308,118 @@ _DIFF_LINE = re.compile(
     r"^\[(PASS|FAIL)\]\s+(\S+)\s+shape=\[\S+\]\s+cos_min=([0-9.\-eE]+)\s+cos_mean=([0-9.\-eE]+)"
 )
 
+
+
+def run_lid(entry: dict, manifest: dict, lid_gguf: Path, sample: Path,
+            work_dir: Path, crispasr_bin: Path) -> str:
+    """Return the language label a LID model assigns, for `lid_mode` entries.
+
+    LID models emit a label, not a transcript, so plain `crispasr -m lid.gguf`
+    cannot drive them (it exits 3). Two modes:
+
+    * ``text``  - text LID (CLD3 / fastText): ``crispasr-lid -m gguf --text
+      <lid_text>``; first field of the first output line.
+    * ``audio`` - audio LID (silero / ecapa / firered): run the pinned host ASR
+      entry ``lid_host_asr`` with ``-dl --lid-backend <lid_backend> --lid-model
+      gguf`` and parse the ``LID -> language = 'xx'`` status line, so the label
+      comes from the model under test, never from the host ASR.
+    """
+    import re
+    mode = entry["lid_mode"]
+    if mode == "text":
+        lid_bin = crispasr_bin.parent / "crispasr-lid"
+        if not lid_bin.exists():
+            die(f"crispasr-lid binary not found at {lid_bin}; build target crispasr-lid")
+        proc = _run_captured([str(lid_bin), "-m", str(lid_gguf), "--text", entry["lid_text"],
+                              "--quiet"], check=True, timeout=120, label="lid-text")
+        lines = [ln.split() for ln in proc.stdout.splitlines() if ln.strip()]
+        if not lines:
+            die(f"crispasr-lid produced no output; stderr tail: ...{proc.stderr[-400:]}")
+        return lines[0][0]
+    if mode != "audio":
+        die(f"unknown lid_mode {mode!r}")
+    host = next((b for b in manifest["backends"] if b["name"] == entry["lid_host_asr"]), None)
+    if host is None:
+        die(f"lid_host_asr={entry['lid_host_asr']!r} not in manifest.backends")
+    host_gguf = hf_download(host["gguf"]["repo"], host["gguf"]["file"],
+                            host["gguf"]["revision"], work_dir)
+    for companion in host["gguf"].get("companion_files", []):
+        c_local = hf_download(host["gguf"]["repo"], companion, host["gguf"]["revision"], work_dir)
+        dest = host_gguf.parent / Path(companion).name
+        if not dest.exists():
+            shutil.copy2(c_local, dest)
+    proc = _run_captured([str(crispasr_bin), "--backend", host["backend_id"], "-m", str(host_gguf),
+                          "-f", str(sample), "-dl", "--lid-backend", entry["lid_backend"],
+                          "--lid-model", str(lid_gguf)],
+                         check=True, timeout=600, label="lid-audio")
+    # Two status formats: the LID module's own "crispasr[lid]: detected 'xx'
+    # (p=..) via <backend>" and the run loop's "LID -> language = 'xx' (<src>, p=..)".
+    found = [(m.group(1), m.group(2)) for m in
+             re.finditer(r"crispasr\[lid\]: detected '([^']*)' \(p=[^)]*\) via (\S+)", proc.stderr)]
+    found += re.findall(r"LID -> language = '([^']*)' \(([^,]*),", proc.stderr)
+    if not found:
+        die(f"no LID result line from --lid-backend {entry['lid_backend']}; "
+            f"stderr tail: ...{proc.stderr[-400:]}")
+    label, source = found[0]
+    print(f"  lid source: {source}")
+    if entry["lid_backend"] not in source:
+        die(f"LID label came from {source!r}, not --lid-backend {entry['lid_backend']}")
+    return label
+
+
+def run_probe(entry: dict, gguf: Path, sample: Path, crispasr_bin: Path) -> int:
+    """Gate a model whose output is not text, via `crispasr-model-probe`.
+
+    The probe prints one JSON object. Kinds:
+
+    * ``embedding`` (titanet) - ``{"dim", "embedding"}``; gate cosine >=
+      ``probe_cos_min`` against the pinned ``probe_expected_embedding``.
+    * ``codes`` (mimo-tokenizer) - ``{"n_codes", "codes"}``; gate the fraction
+      of codes equal to the pinned ``probe_expected_codes`` >= ``probe_match_min``
+      (RVQ argmin can flip a rare near-tie across CPU ISAs).
+
+    With no pinned value yet the probe prints CAPTURE and fails, so a missing
+    pin can never pass silently.
+    """
+    probe_bin = crispasr_bin.parent / "crispasr-model-probe"
+    if not probe_bin.exists():
+        die(f"crispasr-model-probe binary not found at {probe_bin}; build target crispasr-model-probe")
+    kind = entry["probe"]
+    proc = _run_captured([str(probe_bin), kind, str(gguf), str(sample)],
+                         check=True, timeout=900, label=f"probe-{kind}")
+    out = json.loads(proc.stdout)
+    if kind == "embedding":
+        got = out["embedding"]
+        want = entry.get("probe_expected_embedding")
+        if not want:
+            print(f"\033[31m  CAPTURE\033[0m  no pinned embedding; got {json.dumps(got)}")
+            return 1
+        if len(got) != len(want):
+            print(f"\033[31m  FAIL\033[0m  dim {len(got)} != pinned {len(want)}")
+            return 1
+        dot = sum(a * b for a, b in zip(got, want))
+        cos = dot / (math.sqrt(sum(a * a for a in got)) * math.sqrt(sum(b * b for b in want)) or 1.0)
+        norm_ratio = math.sqrt(sum(a * a for a in got)) / (math.sqrt(sum(b * b for b in want)) or 1.0)
+        ok = cos >= float(entry.get("probe_cos_min", 0.999)) and abs(norm_ratio - 1.0) <= 0.01
+        print(f"\033[{32 if ok else 31}m  {'PASS' if ok else 'FAIL'}\033[0m  "
+              f"cos={cos:.6f} (min {entry.get('probe_cos_min', 0.999)}) norm_ratio={norm_ratio:.5f}")
+        return int(not ok)
+    if kind == "codes":
+        got = out["codes"]
+        want_file = entry.get("probe_expected_codes")
+        if not want_file:
+            print(f"\033[31m  CAPTURE\033[0m  no pinned codes; got {json.dumps(out)}")
+            return 1
+        want = json.loads((REPO_ROOT / want_file).read_text())["codes"]
+        if len(got) != len(want):
+            print(f"\033[31m  FAIL\033[0m  {len(got)} codes != pinned {len(want)}")
+            return 1
+        match = sum(a == b for a, b in zip(got, want)) / max(1, len(want))
+        ok = match >= float(entry.get("probe_match_min", 0.99))
+        print(f"\033[{32 if ok else 31}m  {'PASS' if ok else 'FAIL'}\033[0m  "
+              f"code match={match:.4f} over {len(want)} (min {entry.get('probe_match_min', 0.99)})")
+        return int(not ok)
+    die(f"unknown probe kind {kind!r}")
 
 def parse_diff_stdout(stdout: str) -> dict[str, float]:
     """Parse a crispasr-diff stdout blob into {stage_name: cos_min}.
@@ -306,12 +491,11 @@ def run_diff(diff_bin: Path, backend_id: str, gguf: Path, ref: Path, sample: Pat
     the harness's verdict and only fail if a stage is missing or the
     process crashed outright.
     """
-    proc = subprocess.run(
+    proc = _run_captured(
         [str(diff_bin), backend_id, str(gguf), str(ref), str(sample)],
-        capture_output=True,
-        text=True,
         check=False,
         timeout=600,
+        label="diff",
     )
     if proc.returncode < 0:
         die(f"crispasr-diff died from signal {-proc.returncode}\n"
@@ -368,6 +552,21 @@ def transcript_gate(entry: dict, actual: str) -> tuple[bool, list[str]]:
     return ok, [f"{verdict}  {gate}{suffix}", f"    expected: {expected!r}", f"    actual:   {actual!r}"]
 
 
+def validate_exact_diff_transcript(entry: dict) -> None:
+    """Reject incomplete full-precision controls before downloading models."""
+    required = entry.get("require_exact_diff_transcript", False)
+    if not isinstance(required, bool):
+        raise ValueError("require_exact_diff_transcript must be boolean")
+    if required and (not entry.get("diff_gguf") or entry.get("skip_diff", False)
+                     or not entry.get("transcript_reference")):
+        raise ValueError("Exact diff transcript requires diff_gguf, stage diff and independent transcript_reference")
+
+
+def exact_diff_transcript_gate(entry: dict, actual: str) -> tuple[bool, list[str]]:
+    """The F16 control always requires zero error against the original target."""
+    return transcript_gate({**entry, "transcript_tolerance": {"cer_max": 0.0, "wer_max": 0.0}}, actual)
+
+
 def verify_transcript_reference(entry: dict, reference: Path, sample: Path,
                                 work_dir: Path) -> str:
     """Verify a transcript target against pinned, independent CTC logits.
@@ -417,6 +616,8 @@ def regression_for(name: str, manifest: dict, work_dir: Path,
     entry = next((b for b in manifest["backends"] if b["name"] == name), None)
     if entry is None:
         die(f"backend '{name}' not in manifest")
+
+    validate_exact_diff_transcript(entry)
 
     gguf_local = hf_download(
         entry["gguf"]["repo"],
@@ -473,10 +674,24 @@ def regression_for(name: str, manifest: dict, work_dir: Path,
             raise ValueError("Transcript provenance requires an independent reference dump")
         verify_transcript_reference(entry, ref_local, sample, work_dir)
 
-    # ----- 1. Transcript -----
-    print(f"\n[transcript] {name}")
-    actual = run_transcript(crispasr_bin, gguf_local, sample,
-                            srt=entry.get("transcript_format") == "srt")
+    # ----- 1. Transcript (or language-ID label for `lid_mode` entries) -----
+    if "probe" in entry:
+        print(f"\n[probe] {name}")
+        return run_probe(entry, gguf_local, sample, crispasr_bin)
+    # `asr_extra_files`: pinned files from any repo, each passed as `<arg> <path>`
+    # (e.g. mimo-asr's audio tokenizer via --codec-model).
+    extra_args: list[str] = []
+    for extra in entry.get("asr_extra_files", []):
+        local = hf_download(extra["repo"], extra["file"], extra["revision"], work_dir)
+        extra_args += [extra["arg"], str(local)]
+    if entry.get("lid_mode"):
+        print(f"\n[lid] {name}")
+        actual = run_lid(entry, manifest, gguf_local, sample, work_dir, crispasr_bin)
+    else:
+        print(f"\n[transcript] {name}")
+        actual = run_transcript(crispasr_bin, gguf_local, sample,
+                                srt=entry.get("transcript_format") == "srt",
+                                extra_args=extra_args)
     # WER-normalised gate, shared with the Kaggle suite; see transcript_gate.
     ok, lines = transcript_gate(entry, actual)
     for ln in lines:
@@ -501,17 +716,25 @@ def regression_for(name: str, manifest: dict, work_dir: Path,
         dg = entry["diff_gguf"]
         diff_gguf = hf_download(dg.get("repo", entry["gguf"]["repo"]), dg["file"],
                                 dg.get("revision", entry["gguf"]["revision"]), work_dir)
+    if entry.get("require_exact_diff_transcript", False):
+        print(f"\n[transcript-f16] {name}")
+        control = run_transcript(crispasr_bin, diff_gguf, sample,
+                                 srt=entry.get("transcript_format") == "srt", label="transcript-f16")
+        control_ok, control_lines = exact_diff_transcript_gate(entry, control)
+        for line in control_lines:
+            print(line)
+        failures += int(not control_ok)
     print(f"\n[diff-harness] {name}  ({diff_gguf.name})")
     stages = run_diff(diff_bin, entry["backend_id"], diff_gguf, ref_local, sample)
     thresholds = entry["diff_thresholds"]
     passes, fails, missing, extras = evaluate_stage_thresholds(stages, thresholds, **stage_gate_kwargs(entry))
     for stage in missing:
-        print(f"\033[33m  SKIP\033[0m {stage}  (not captured by diff harness)")
+        print(f"\033[31m  FAIL\033[0m {stage}  (required stage not captured by diff harness)")
     for stage, cos_min, threshold in passes:
         print(f"\033[32m  PASS\033[0m {stage:24s} cos_min={cos_min:.6f}  threshold={threshold}")
     for stage, cos_min, threshold in fails:
         print(f"\033[31m  FAIL\033[0m {stage:24s} cos_min={cos_min:.6f}  threshold={threshold}")
-    failures += len(fails)
+    failures += len(fails) + len(missing)
     # Captured but ungated: no stage_threshold_default, or listed in
     # advisory_stages. Add a threshold (or a default) if the stage is meant to hold.
     for stage, cos_min in extras:
@@ -654,19 +877,22 @@ def tts_roundtrip_for(name: str, manifest: dict, work_dir: Path,
         syn_cmd += ["--codec-model", str(codec_local)]
     syn_cmd += list(entry.get("tts_extra_args", []))
     try:
-        proc = subprocess.run(syn_cmd, capture_output=True, text=True,
-                              timeout=300)
+        tts_timeout = int(entry.get("tts_timeout_s", 300))
+        proc = _run_captured(syn_cmd, check=False, timeout=tts_timeout, label="tts-synth")
     except subprocess.TimeoutExpired:
+        _preserve_tts_wav(name, out_wav)
         if advisory:
-            return advisory_skip("TTS synth timed out after 300 s")
-        die(f"{name}: TTS synth timed out after 300 s")
+            return advisory_skip(f"TTS synth timed out after {tts_timeout} s")
+        die(f"{name}: TTS synth timed out after {tts_timeout} s")
     if proc.returncode != 0:
+        _preserve_tts_wav(name, out_wav)
         if advisory:
             return advisory_skip(f"TTS synth crashed (rc={proc.returncode})")
         print(f"\033[31m  FAIL\033[0m  TTS synth crashed (rc={proc.returncode})")
         print(f"    stderr tail: ...{(proc.stderr or '')[-300:]}")
         return 1
     if not out_wav.is_file() or out_wav.stat().st_size < 1000:
+        _preserve_tts_wav(name, out_wav)
         if advisory:
             return advisory_skip(f"TTS produced no usable output: {out_wav}")
         print(f"\033[31m  FAIL\033[0m  TTS produced no usable output: {out_wav}")
@@ -679,13 +905,14 @@ def tts_roundtrip_for(name: str, manifest: dict, work_dir: Path,
                "-f", str(out_wav),
                "--no-prints"]
     try:
-        proc = subprocess.run(asr_cmd, capture_output=True, text=True,
-                              timeout=180)
+        proc = _run_captured(asr_cmd, check=False, timeout=180, label="roundtrip-asr")
     except subprocess.TimeoutExpired:
+        _preserve_tts_wav(name, out_wav)
         if advisory:
             return advisory_skip("ASR roundtrip timed out after 180 s")
         die(f"{name}: ASR roundtrip timed out after 180 s")
     if proc.returncode != 0:
+        _preserve_tts_wav(name, out_wav)
         if advisory:
             return advisory_skip(f"ASR roundtrip crashed (rc={proc.returncode})")
         print(f"\033[31m  FAIL\033[0m  ASR roundtrip crashed (rc={proc.returncode})")
@@ -701,6 +928,8 @@ def tts_roundtrip_for(name: str, manifest: dict, work_dir: Path,
     wer_max = float(entry["wer_max"])
     _, wer = compute_transcript_metrics(tts_phrase, transcript)
     ok = wer <= wer_max
+    if not ok or os.environ.get("REGRESSION_KEEP_TTS_WAV") == "1":
+        _preserve_tts_wav(name, out_wav)
     # `advisory: true` entries report their WER but never fail the run — for
     # legitimately weak / high-variance TTS models (e.g. bark-small) whose
     # roundtrip can't clear a tight cross-platform bar. NOT for masking a real
@@ -719,6 +948,78 @@ def tts_roundtrip_for(name: str, manifest: dict, work_dir: Path,
     if raw_transcript != transcript:
         print(f"    (raw incl. AI-disclosure: {raw_transcript!r})")
     return 0 if (ok or advisory) else 1
+
+
+def compare_alignment(expected: list[dict], actual: list[dict], tolerance: float) -> tuple[bool, str, dict]:
+    """Compare word alignments: identical normalized words, every start/end
+    within ``tolerance`` seconds. Returns (ok, reason, stats)."""
+    def norm(word: str) -> str:
+        return re.sub(r"[^\w]", "", word.lower())
+
+    if not expected:
+        return False, "expected alignment is empty", {}
+    if len(expected) != len(actual):
+        return False, f"word count {len(actual)} != expected {len(expected)}", {}
+    got = [norm(str(w.get("word", ""))) for w in actual]
+    want = [norm(str(w["word"])) for w in expected]
+    if got != want:
+        first = next(i for i, (a, b) in enumerate(zip(got, want)) if a != b)
+        return False, f"word {first}: {got[first]!r} != expected {want[first]!r}", {}
+    errors = []
+    for a, b in zip(actual, expected):
+        for key in ("start", "end"):
+            try:
+                value = float(a[key])
+            except (KeyError, TypeError, ValueError):
+                return False, f"missing or non-numeric {key!r} for {a.get('word')!r}", {}
+            if not math.isfinite(value):
+                return False, f"non-finite {key} for {a.get('word')!r}", {}
+            errors.append(abs(value - float(b[key])))
+    stats = {"words": len(actual), "max_abs_s": max(errors), "mean_abs_s": sum(errors) / len(errors)}
+    if stats["max_abs_s"] > tolerance:
+        return False, f"max timestamp error {stats['max_abs_s']:.3f}s > {tolerance}s", stats
+    return True, "", stats
+
+
+def align_for(name: str, manifest: dict, work_dir: Path, crispasr_bin: Path) -> int:
+    """Run one forced-aligner regression (manifest.align_backends).
+
+    Downloads the pinned aligner GGUF, runs ``crispasr --align-only`` on the
+    entry's sample and reference text, and compares the JSON word alignment
+    with the pinned expected words (``expected_source`` records where they came
+    from, e.g. the upstream Python implementation). Returns failures (0/1).
+    """
+    entry = next((b for b in manifest.get("align_backends", []) if b["name"] == name), None)
+    if entry is None:
+        die(f"aligner '{name}' not in manifest.align_backends")
+    g = entry["gguf"]
+    print(f"\n[align] {name}  ({g['repo']}@{g['revision'][:8]}::{g['file']})")
+    print(f"  expected  {entry['expected_source']}")
+    # The Qwen3 forced-aligner path is selected by filename; keep the pinned name.
+    gguf = hf_download(g["repo"], g["file"], g["revision"], work_dir)
+    sample = REPO_ROOT / entry["sample"]
+    work_dir.mkdir(parents=True, exist_ok=True)
+    out_json = work_dir / f"align_{name}.json"
+    cmd = [str(crispasr_bin), "--align-only", "-am", str(gguf), "-f", str(sample),
+           "--ref-text", entry["ref_text"], "--align-format", "json", "--align-output", str(out_json),
+           "-ng", "-t", str(entry.get("threads", 2))] + list(entry.get("extra_args", []))
+    proc = _run_captured(cmd, check=False, timeout=int(entry.get("timeout_s", 900)), label="align")
+    if proc.returncode != 0 or not out_json.exists():
+        print(f"\033[31m  FAIL\033[0m  crispasr --align-only exited {proc.returncode}")
+        print((proc.stderr or "")[-2000:])
+        return 1
+    try:
+        actual = json.loads(out_json.read_text())
+    except ValueError as exc:
+        print(f"\033[31m  FAIL\033[0m  unreadable alignment JSON: {exc}")
+        return 1
+    ok, reason, stats = compare_alignment(entry["expected_words"], actual, float(entry["tolerance_s"]))
+    if ok:
+        print(f"\033[32m  PASS\033[0m  {stats['words']} words, max |dt| {stats['max_abs_s']:.3f}s "
+              f"(tol {entry['tolerance_s']}s)")
+        return 0
+    print(f"\033[31m  FAIL\033[0m  {reason}")
+    return 1
 
 
 def dry_run(manifest: dict, backend_filter: str | None = None) -> int:
@@ -790,18 +1091,22 @@ def dry_run(manifest: dict, backend_filter: str | None = None) -> int:
     failures = 0
     backends = manifest["backends"]
     tts_backends = manifest.get("tts_backends", [])
+    align_backends = manifest.get("align_backends", [])
     if backend_filter:
+        align_backends = [b for b in align_backends if b["name"] == backend_filter]
         filt_asr = [b for b in backends if b["name"] == backend_filter]
         filt_tts = [b for b in tts_backends if b["name"] == backend_filter]
-        if not filt_asr and not filt_tts:
+        if not filt_asr and not filt_tts and not align_backends:
             die(f"backend '{backend_filter}' not in manifest")
         backends = filt_asr
         tts_backends = filt_tts
 
     print(f"dry-run: fixtures {fx_repo}@{fx_rev[:8]} has {len(fx_files)} files")
-    print(f"dry-run: checking {len(backends)} ASR + {len(tts_backends)} TTS backend(s)")
+    print(f"dry-run: checking {len(backends)} ASR + {len(tts_backends)} TTS + "
+          f"{len(align_backends)} aligner backend(s)")
 
     for entry in backends:
+        validate_exact_diff_transcript(entry)
         name = entry["name"]
         # skip_preflight: true — GGUF repo temporarily inaccessible (e.g. HF
         # private-repo storage limit). Dry-run skips the artifact check so CI
@@ -942,7 +1247,25 @@ def dry_run(manifest: dict, backend_filter: str | None = None) -> int:
             continue
         print(f"  \033[32mPASS\033[0m {name}  (TTS roundtrip via {asr_ref})")
 
-    total = len(backends) + len(tts_backends)
+    for entry in align_backends:
+        name = entry["name"]
+        missing = [k for k in ("gguf", "sample", "ref_text", "expected_words", "expected_source", "tolerance_s")
+                   if k not in entry]
+        if missing:
+            print(f"  \033[31mFAIL\033[0m {name}: align entry missing {missing}")
+            failures += 1
+            continue
+        if not (REPO_ROOT / entry["sample"]).exists():
+            print(f"  \033[31mFAIL\033[0m {name}: sample {entry['sample']} not in repo")
+            failures += 1
+            continue
+        if not _check_pinned_file("align gguf", name, entry["gguf"]["repo"],
+                                  entry["gguf"]["revision"], entry["gguf"]["file"]):
+            failures += 1
+            continue
+        print(f"  \033[32mPASS\033[0m {name}  (aligner vs {entry['expected_source']})")
+
+    total = len(backends) + len(tts_backends) + len(align_backends)
     if failures == 0:
         print(f"\n\033[32mOK\033[0m  dry-run: all {total} backend(s) "
               f"have their pinned artifacts on HF")
@@ -996,10 +1319,12 @@ def main() -> int:
     asr_entry = next((b for b in manifest["backends"] if b["name"] == backend_name), None)
     tts_entry = next((b for b in manifest.get("tts_backends", [])
                       if b["name"] == backend_name), None) if asr_entry is None else None
+    align_entry = next((b for b in manifest.get("align_backends", [])
+                        if b["name"] == backend_name), None) if asr_entry is None and tts_entry is None else None
 
-    if asr_entry is None and tts_entry is None:
-        die(f"backend '{backend_name}' not in manifest.backends or "
-            f"manifest.tts_backends")
+    if asr_entry is None and tts_entry is None and align_entry is None:
+        die(f"backend '{backend_name}' not in manifest.backends, "
+            f"manifest.tts_backends or manifest.align_backends")
 
     # crispasr-diff is only needed for full ASR diff entries
     # (skip_diff=false). TTS roundtrip doesn't use it.
@@ -1014,7 +1339,12 @@ def main() -> int:
     keep_work = os.environ.get("KEEP_WORK") == "1"
 
     try:
-        if tts_entry is not None:
+        diagnostics = os.environ.get("REGRESSION_DIAGNOSTICS_DIR")
+        if diagnostics and Path(diagnostics).resolve().is_relative_to(work_root.resolve()):
+            die("REGRESSION_DIAGNOSTICS_DIR must be outside WORK_DIR so cleanup preserves evidence")
+        if align_entry is not None:
+            failures = align_for(backend_name, manifest, work_root, crispasr_bin)
+        elif tts_entry is not None:
             failures = tts_roundtrip_for(
                 backend_name, manifest, work_root, crispasr_bin)
         else:

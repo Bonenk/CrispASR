@@ -363,6 +363,8 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         params.language = whisper_param_turn_lowercase(ARGV_NEXT);
     } else if (arg == "-dl" || arg == "--detect-language") {
         params.detect_language = true;
+    } else if (arg == "--lid-full-recording") {
+        params.lid_full_recording = true;
     } else if (arg == "--prompt") {
         params.prompt = ARGV_NEXT;
     } else if (arg == "--ask") {
@@ -496,6 +498,8 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
         } else {
             fprintf(stderr, "crispasr: --att-context expects \"L,R\" (e.g. 128,128 or -1,-1), got '%s'\n", v.c_str());
         }
+    } else if (arg == "--hikari-stride" || arg == "--hikari-refresh-stride") {
+        params.hikari_refresh_stride = std::stoi(ARGV_NEXT);
     } else if (arg == "--lid-backend") {
         params.lid_backend = ARGV_NEXT;
     } else if (arg == "--lid-model") {
@@ -594,9 +598,10 @@ static bool whisper_params_parse_arg_backend_vad(int argc, char** argv, int& i, 
 static bool whisper_params_parse_arg_tts_sampling(int argc, char** argv, int& i, whisper_params& params) {
     std::string arg = argv[i];
 #define ARGV_NEXT (((i + 1) < argc) ? argv[++i] : requires_value_error(arg))
-    if (arg == "--tts-top-k") {
+    // --top-k/--top-p are generic aliases (#564: moss-diarize reads the same fields).
+    if (arg == "--tts-top-k" || arg == "--top-k") {
         params.tts_top_k = std::stoi(ARGV_NEXT);
-    } else if (arg == "--tts-top-p") {
+    } else if (arg == "--tts-top-p" || arg == "--top-p") {
         params.tts_top_p = std::stof(ARGV_NEXT);
     } else {
         return false;
@@ -694,6 +699,8 @@ static bool whisper_params_parse_arg_streaming_tts(int argc, char** argv, int& i
         params.align_format = ARGV_NEXT;
     } else if (arg == "--align-only") {
         params.align_only = true;
+    } else if (arg == "--ultra-head") {
+        params.ultra_head = ARGV_NEXT;
     } else if (arg == "--align-granularity") {
         params.align_granularity = ARGV_NEXT;
     } else if (arg == "--text-file") {
@@ -1114,7 +1121,7 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             params.hotwords.empty() ? "" : params.hotwords.c_str());
     fprintf(out,
             "             --context TEXT        [%-7s] hotword/context text injected into the prompt "
-            "(vibevoice-asr only)\n",
+            "(qwen3, vibevoice-asr)\n",
             params.context.empty() ? "" : "set");
     fprintf(out,
             "             --prefix-text TEXT    [%-7s] granite incremental decoding: seed the transcript so "
@@ -1270,6 +1277,10 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
         params.lid_backend.c_str());
     fprintf(out, "  --lid-model FNAME                 [%-7s] optional LID model path (default ggml-tiny.bin)\n",
             params.lid_model.c_str());
+    fprintf(out,
+            "  --lid-full-recording              [%-7s] opt in to language detection across all 15 s windows; "
+            "duration-weighted vote (default: first 15 s)\n",
+            params.lid_full_recording ? "true" : "false");
     fprintf(out,
             "  --lid-on-transcript FNAME         [%-7s] post-ASR text LID. Path or "
             "'auto[:cld3|glotlid|lid-fasttext176]' (default cld3, auto-downloaded). "
@@ -1488,6 +1499,9 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "frames (~80ms ea) — true windowed attn (O(T*window) mem, NeMo rel_pos_local_attn); "
             "-1,-1 = full. CRISPASR_FC_WINDOWED_ATTN=0 forces legacy masked-full\n",
             "model");
+    fprintf(out,
+            "             --hikari-stride N      [%-7d] hikari strided encoder refresh interval (0 = exact, K>0)\n",
+            params.hikari_refresh_stride);
     fprintf(out, "             --lcs-dedup VAL        [%-7s] sub-word LCS dedup across chunk boundaries: auto|on|off\n",
             params.lcs_dedup.c_str());
     fprintf(out,
@@ -1570,6 +1584,7 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "                                                 --text-file - reads from stdin (auto-detects format);\n"
             "                                                 .json accepts CrispASR --output-json transcription\n"
             "                                                 -m/--backend, --vad, --max-len are unused here\n"
+            "             --ultra-head FNAME        optional Ultra local-head GGUF for --align-only\n"
             "             --align-granularity G     [auto   ] align-only output units: auto|word|segment\n"
             "                                                 (segment = re-timed input cues/segments;\n"
             "                                                 auto = segment for .srt/.json, word otherwise)\n");
@@ -1616,13 +1631,14 @@ static void whisper_print_usage(int /*argc*/, char** argv, const whisper_params&
             "12.5 Hz on the shipped models, so 80 ms each and N=25 floors at ~2 s. -1 = model default\n",
             params.tts_min_speech_tokens);
     fprintf(out,
-            "             --tts-top-k N            [%-7s] TTS top-k cutoff (dia/tada/chatterbox/moss-tts); "
+            "             --tts-top-k, --top-k N   [%-7s] top-k cutoff (dia/tada/chatterbox/moss-tts/moss-diarize); "
             "0 disables filtering\n",
             "default");
-    fprintf(out,
-            "             --tts-top-p X            [%-7s] TTS nucleus threshold (dia/tada/chatterbox/moss-tts); "
-            "1 disables filtering\n",
-            "default");
+    fprintf(
+        out,
+        "             --tts-top-p, --top-p X   [%-7s] nucleus threshold (dia/tada/chatterbox/moss-tts/moss-diarize); "
+        "1 disables filtering\n",
+        "default");
     fprintf(out,
             "             --tts-cfg-scale X        [%-7s] TTS CFG guidance scale "
             "(vibevoice/chatterbox/f5/tada/irodori/bt2-tts; "
@@ -2570,6 +2586,10 @@ int main(int argc, char** argv) {
         whisper_print_usage(argc, argv, params, stderr);
         return 1;
     }
+    if (!params.ultra_head.empty() && !params.align_only) {
+        fprintf(stderr, "crispasr: --ultra-head requires --align-only\n");
+        return 1;
+    }
 
     // Argument validation belongs before dispatch. This check used to sit after
     // every crispasr_run_backend() early return, so it only ever ran on the
@@ -2666,6 +2686,12 @@ int main(int argc, char** argv) {
             }
         }
     }
+
+    // #560: --detect-language is an exit action, including when -m names an
+    // invalid or absent ASR model. Route before --hf-repo and model dispatch so
+    // only the selected LID provider may resolve/load a model.
+    if (params.detect_language && !params.server && !params.dry_run_resolve)
+        return crispasr_run_lid_only(params);
 
     // Issue #128 — resolve --hf-repo / --hf-file early, before any
     // model-path interpretation downstream. Synthesise the HF resolve

@@ -17,7 +17,7 @@ per-backend porting detail (Per-model port notes + the family cross-reference).
 Reach for the topic groups when you are stuck on a *technique*, and the
 cross-reference when you already know which model you are touching.
 
-## Index by topic (336 lessons)
+## Index by topic (338 lessons)
 
 **Security & untrusted input** (2)
 
@@ -96,7 +96,7 @@ cross-reference when you already know which model you are touching.
 - L19241 — Fused ggml_flash_attn_ext accumulates KQ in F16 and set_prec is silently ignored on P100/sm_60 — a repo-wide latent class, but fix by SENSITIVITY not by count
 - L19278 — The session ABI re-implements every backend — a rate the CLI resamples is a constant there, and a runtime probe turns a 2-hour check into 4 seconds
 
-**Parity, the diff harness & ground truth** (45)
+**Parity, the diff harness & ground truth** (46)
 
 - L80 — Dia: teacher forcing, real feedback and complete speech catch different bugs
 - L116 — Nemotron: CPU window parity does not establish CUDA window parity (2026-10-02, #487)
@@ -143,6 +143,7 @@ cross-reference when you already know which model you are touching.
 - L18668 — Chatterbox Multilingual V3: checkpoint names, quant hashes, and a non-silent clone are not parity
 - L19017 — Device-side argmax can cost more than the readback it removes, and an unused graph output still runs
 - L19458 — 314. Index-Echo 9B: preload functional child weights before trusting offloaded cache references
+- L19786 — 2026-10-25 — CSM CPU differences exposed dropped RoPE metadata; compare the original reference before changing sampling
 
 **ggml graphs, allocation & caching** (51)
 
@@ -334,7 +335,7 @@ cross-reference when you already know which model you are touching.
 - L17279 — CrispEmbed #31 WASM OCR e2e
 - L19386 — 313. Index-Echo: audit effective nested dtypes and Silero waveform history
 
-**Per-model port notes** (48)
+**Per-model port notes** (49)
 
 - L967 — A model's capability list cannot be inferred from its vocabulary — and forcing a fake list does not simulate having the capability
 - L3572 — Multi-stream token architecture (Mini-Omni2)
@@ -384,6 +385,7 @@ cross-reference when you already know which model you are touching.
 - L19624 — 2026-10-06 — A GGUF's `block_count` can include blocks that are not part of the trunk (Qwen3.5 MTP)
 - L19687 — Dolphin noncausal CSGU needs padding after LayerNorm (2026-10-12, #540)
 - L19724 — M1 OmniVoice attention copies and warm shader-cache controls
+- L19821 — OpenVoice2 — zero input is not absent conditioning; ordered flow and final activation defaults
 
 **Uncategorised** (12)
 
@@ -416,7 +418,7 @@ lookup, not a partition.
 - **moss** (13) — L1147, L1343, L1835, L2037, L2212, L2218, L2509, L2534, L2559, L3681, L14885, L15640, L15658
 - **firered** (9) — L2004, L5192, L5283, L5864, L6031, L6895, L14026, L15771, L15814
 - **funasr / sensevoice / SANM** (2) — L9627, L11891
-- **kyutai / moshi / mimi** (7) — L2224, L2288, L5149, L12061, L12835, L12991, L17374
+- **kyutai / moshi / mimi** (8) — L2224, L2288, L5149, L12061, L12835, L12991, L17374, L19786
 - **dia** (6) — L80, L1966, L12020, L12095, L12315, L17418
 - **parler** (1) — L12389
 - **speecht5** (2) — L12020, L12315
@@ -427,7 +429,7 @@ lookup, not a partition.
 - **indextts** (1) — L8563
 - **orpheus / SNAC** (1) — L3460
 - **voxcpm2** (4) — L9233, L9437, L9560, L18409
-- **openvoice2** (1) — L13170
+- **openvoice2** (2) — L13170, L19821
 - **glm-asr** (1) — L14432
 - **qwen3** (18) — L2037, L3911, L4614, L5283, L7962, L8563, L9233, L9627, L11609, L14391, L14489, L14582, L15265, L15601, L16019, L18027, L18530, L19624
 - **madlad / T5** (1) — L7857

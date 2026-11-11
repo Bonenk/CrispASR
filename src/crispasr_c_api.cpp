@@ -15,6 +15,7 @@
 #include "crispasr_session.h"
 #include "core/win_compat.h"
 #include "core/arch_backend_map.h" // #335: general.architecture → backend table, SHARED with the CLI
+#include "core/backend_aliases.h"
 #include "core/parakeet_gguf.h"
 #include "core/bpe.h"
 #include "core/utf8.h"
@@ -210,6 +211,10 @@
 #include "miotts.h"
 #define CA_HAVE_MIOTTS 1
 #endif
+#if __has_include("arktts.h")
+#include "arktts.h"
+#define CA_HAVE_ARKTTS 1
+#endif
 #if __has_include("confucius4_tts.h")
 #include "confucius4_tts.h"
 #define CA_HAVE_CONFUCIUS4_TTS 1
@@ -391,6 +396,14 @@
 #include "mel_band_roformer.h"
 #define CA_HAVE_MEL_BAND_ROFORMER 1
 #endif
+#if __has_include("scnet.h")
+#include "scnet.h"
+#define CA_HAVE_SCNET 1
+#endif
+#if __has_include("mini_bs_roformer.h")
+#include "mini_bs_roformer.h"
+#define CA_HAVE_MINI_BS_ROFORMER 1
+#endif
 #if __has_include("htdemucs.h")
 #include "htdemucs.h"
 #define CA_HAVE_HTDEMUCS 1
@@ -398,6 +411,10 @@
 #if __has_include("rvc_svc.h")
 #include "rvc_svc.h"
 #define CA_HAVE_RVC_SVC 1
+#endif
+#if __has_include("meanvc2.h")
+#include "meanvc2.h"
+#define CA_HAVE_MEANVC2 1
 #endif
 #if __has_include("btc_chords.h")
 #include "btc_chords.h"
@@ -1090,6 +1107,7 @@ struct crispasr_stream {
     int keep_ms = 200;
     std::string language; // empty = auto
     bool translate = false;
+    int audio_ctx = 0;
 
     int n_samples_step = 0; // cached from step_ms
     int n_samples_length = 0;
@@ -1292,6 +1310,27 @@ static int crispasr_stream_run_decode(crispasr_stream* s) {
     wparams.language = s->language.empty() ? nullptr : s->language.c_str();
     wparams.detect_language = s->language.empty();
     wparams.no_context = true;
+
+    // Strided audio context for streaming: bound encoder evaluation context to
+    // the active sliding window instead of padding every step to 30s (1500 frames).
+    // Gated by CRISPASR_WHISPER_STREAM_AUDIO_CTX or crispasr_session_set_audio_ctx:
+    //   0 = default: full 1500 padding (100% baseline parity)
+    //   1 = adaptive context bounded to sliding window
+    //  >1 = explicit fixed context size (e.g. 1024 for 33% speedup)
+    static const int stream_audio_ctx_gate = []() {
+        const char* e = getenv("CRISPASR_WHISPER_STREAM_AUDIO_CTX");
+        return e ? atoi(e) : 0;
+    }();
+    const int effective_audio_ctx = (s->audio_ctx > 0) ? s->audio_ctx : stream_audio_ctx_gate;
+    if (effective_audio_ctx != 0 && !pcm.empty()) {
+        if (effective_audio_ctx > 1) {
+            wparams.audio_ctx = std::min(1500, effective_audio_ctx);
+        } else {
+            const int enc_frames = (int)((pcm.size() + 319) / 320);
+            const int enc_ctx = std::min(1500, std::max(64, ((enc_frames + 31) / 32) * 32));
+            wparams.audio_ctx = enc_ctx;
+        }
+    }
 
     if (whisper_full(s->ctx, wparams, pcm.data(), (int)pcm.size()) != 0) {
         return -1;
@@ -1958,6 +1997,19 @@ struct crispasr_session {
     // one. Only effective when temperature > 0. Default 1 (no resampling).
     int best_of = 1;
     int max_new_tokens = 0;
+    // Issue #574: Dynamic token budget proportional to piece audio length.
+    // When > 0, each piece gets max(max_new_tokens_min, round(rate * piece_seconds)).
+    // If flat max_new_tokens is also set (> 0), piece budget is capped at max_new_tokens.
+    float max_new_tokens_per_second = 0.0f;
+    int max_new_tokens_min = 0;
+    // Issue #574: Session-level auto-chunking controls.
+    // autochunk_enabled: -1 = unset (use CRISPASR_SESSION_AUTOCHUNK or default true),
+    //                     0 = explicitly disabled,
+    //                     1 = explicitly enabled.
+    // autochunk_seconds:  0 = unset (use CRISPASR_SESSION_CHUNK_SECONDS or default 30),
+    //                    >0 = explicit chunk window in seconds.
+    int autochunk_enabled = -1;
+    int autochunk_seconds = 0;
     // #360: floor on generated audio length for the MOSS TTS backends, applied
     // at the synth-params site the way `language` is. -1 = leave the model's
     // own default (0 = no floor). Not a runtime setter because moss exposes
@@ -1966,6 +2018,13 @@ struct crispasr_session {
     float frequency_penalty = 0.0f;
     float temperature = 0.0f; // 0 = greedy / backend default
     uint64_t seed = 0;        // 0 = time-based
+    // Session-level sampling knobs for decoders that read them at transcribe
+    // time (MOSS-Diarize, #564). -1 = unset. do_sample: 0 forces greedy, 1
+    // samples (temperature 1.0 when none was set), unset samples iff
+    // temperature > 0. top_k <= 0 / top_p outside (0,1) disable filtering.
+    int do_sample = -1;
+    int top_k = -1;
+    float top_p = -1.0f;
 
     // ── §90 session-level beam-search width ──────────────────────────────
     // beam_size > 1 activates beam search for backends that support it:
@@ -2082,6 +2141,10 @@ struct crispasr_session {
     // (keep the model default). Applied to parakeet_ctx before each transcribe.
     int parakeet_att_context_left = INT_MIN;
     int parakeet_att_context_right = INT_MIN;
+    // Whisper audio context: bounds encoder evaluation context (0 = full 1500 pad).
+    int audio_ctx = 0;
+    // Strided window refresh interval for Hikari streaming (-1 = default 16, 0 = exact).
+    int hikari_refresh_stride = -1;
 
     // Issue #208: per-session progress callback for long-form (chunked)
     // transcription. Fired once per finished window from the chunked merge
@@ -2209,6 +2272,9 @@ struct crispasr_session {
 #ifdef CA_HAVE_MIOTTS
     miotts_context* miotts_ctx = nullptr;
 #endif
+#ifdef CA_HAVE_ARKTTS
+    arktts_context* arktts_ctx = nullptr;
+#endif
 #ifdef CA_HAVE_CONFUCIUS4_TTS
     confucius4_tts_context* confucius4_ctx = nullptr;
 #endif
@@ -2265,6 +2331,14 @@ struct crispasr_session {
     mel_band_roformer_context* mbr_ctx = nullptr;
     mel_band_roformer_result* mbr_last_result = nullptr;
 #endif
+#ifdef CA_HAVE_SCNET
+    scnet_context* scnet_ctx = nullptr;
+    scnet_result* scnet_last_result = nullptr;
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    mini_bs_roformer_context* mini_bsr_ctx = nullptr;
+    mini_bs_roformer_result* mini_bsr_last_result = nullptr;
+#endif
 #ifdef CA_HAVE_HTDEMUCS
     htdemucs_context* htdemucs_ctx = nullptr;
     htdemucs_result* htdemucs_last_result = nullptr;
@@ -2272,6 +2346,9 @@ struct crispasr_session {
 #ifdef CA_HAVE_RVC_SVC
     rvc_svc_context* rvc_ctx = nullptr;
     rvc_svc_result* rvc_last = nullptr;
+#endif
+#ifdef CA_HAVE_MEANVC2
+    meanvc2_context* meanvc2_ctx = nullptr;
 #endif
 #ifdef CA_HAVE_TABCNN
     // Emission scores from the last crispasr_session_tab() call, kept alive so
@@ -2808,7 +2885,7 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
 
     auto* s = new crispasr_session();
     s->model_path = model_path;
-    s->backend = backend_name;
+    s->backend = core_backend::canonical_runtime_name(backend_name);
 #ifdef CRISPASR_HAS_ONNX
     if (s->backend.find("moonshine-") == 0 && s->backend.find("-onnx") != std::string::npos)
         s->backend = "moonshine-onnx";
@@ -3284,6 +3361,21 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         return s;
     }
 #endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->backend == "arktts" || s->backend == "audio8-tts" || s->backend == "ark-tts") {
+        arktts_context_params p = arktts_context_default_params();
+        p.n_threads = s->n_threads;
+        p.verbosity = g_open_verbosity_tls;
+        p.use_gpu = s->use_gpu;
+        p.temperature = 0.8f;
+        s->arktts_ctx = arktts_init_from_file(model_path, p);
+        if (!s->arktts_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
 #ifdef CA_HAVE_PIANO_TRANSCRIPTION
     if (s->backend == "piano-transcription" || s->backend == "piano_transcription") {
         piano_transcription_params p = piano_transcription_default_params();
@@ -3428,6 +3520,40 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         return s;
     }
 #endif
+#ifdef CA_HAVE_SCNET
+    if (s->backend == "scnet" || s->backend == "scnet-large") {
+        s->backend = "scnet";
+        auto mp = scnet_default_params();
+        mp.n_threads = s->n_threads;
+        mp.use_gpu = g_open_use_gpu_tls;
+        mp.shift_seed = g_open_seed_tls;
+        // Session has no per-open device field; retain the configured process
+        // preference instead of letting the runtime default reset it to GPU 0.
+        mp.gpu_device = crispasr_gpu_device_pref_storage();
+        s->scnet_ctx = scnet_init_from_file(model_path, mp);
+        if (!s->scnet_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->backend == "mini-bs-roformer" || s->backend == "mini_bs_roformer" || s->backend == "mini-bs-roformer-v2.5") {
+        auto mp = mini_bs_roformer_default_params();
+        mp.n_threads = s->n_threads;
+        mp.use_gpu = g_open_use_gpu_tls;
+        // Session has no per-open device field; retain the configured process
+        // preference instead of letting the runtime default reset it to GPU 0.
+        mp.gpu_device = crispasr_gpu_device_pref_storage();
+        s->mini_bsr_ctx = mini_bs_roformer_init_from_file(model_path, mp);
+        if (!s->mini_bsr_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
 #ifdef CA_HAVE_HTDEMUCS
     if (s->backend == "htdemucs" || s->backend == "demucs") {
         htdemucs_params hp = htdemucs_default_params();
@@ -3448,6 +3574,19 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         p.use_gpu = g_open_use_gpu_tls;
         s->rvc_ctx = rvc_svc_init_from_file(model_path, p);
         if (!s->rvc_ctx) {
+            delete s;
+            return nullptr;
+        }
+        return s;
+    }
+#endif
+#ifdef CA_HAVE_MEANVC2
+    if (s->backend == "meanvc2" || s->backend == "mean-vc2") {
+        meanvc2_context_params p = meanvc2_context_default_params();
+        p.n_threads = s->n_threads;
+        p.use_gpu = g_open_use_gpu_tls;
+        s->meanvc2_ctx = meanvc2_init_from_file(model_path, p);
+        if (!s->meanvc2_ctx) {
             delete s;
             return nullptr;
         }
@@ -3544,6 +3683,9 @@ CA_EXPORT crispasr_session* crispasr_session_open_explicit(const char* model_pat
         if (!s->hikari_ctx) {
             delete s;
             return nullptr;
+        }
+        if (s->hikari_refresh_stride >= 0) {
+            hikari_set_refresh_stride(s->hikari_ctx, s->hikari_refresh_stride);
         }
         // Without Silero's speech probability the policy's wait penalty never
         // rises and the model hardly emits (en->de on jfk: empty text). Same
@@ -4889,6 +5031,10 @@ CA_EXPORT int crispasr_session_output_sample_rate(crispasr_session* s) {
     if (s->speecht5_ctx)
         return 16000;
 #endif
+#ifdef CA_HAVE_MEANVC2
+    if (s->meanvc2_ctx)
+        return 16000;
+#endif
         // Every remaining audio-producing ctx uses the 24 kHz adapter default.
 #ifdef CA_HAVE_BT2_TTS
     // Breeze-TTS-2 renders through the qwen3-tts-tokenizer-12hz codec (24 kHz),
@@ -4936,6 +5082,10 @@ CA_EXPORT int crispasr_session_output_sample_rate(crispasr_session* s) {
 #ifdef CA_HAVE_MIOTTS
     if (s->miotts_ctx)
         return miotts_get_sample_rate(s->miotts_ctx);
+#endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx)
+        return arktts_get_sample_rate(s->arktts_ctx);
 #endif
 #ifdef CA_HAVE_CONFUCIUS4_TTS
     if (s->confucius4_ctx)
@@ -5120,6 +5270,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #ifdef CA_HAVE_MIOTTS
     list += ",miotts";
 #endif
+#ifdef CA_HAVE_ARKTTS
+    list += ",arktts";
+#endif
 #ifdef CA_HAVE_CONFUCIUS4_TTS
     list += ",confucius4-tts";
 #endif
@@ -5159,6 +5312,12 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #ifdef CA_HAVE_MEL_BAND_ROFORMER
     list += ",mel-band-roformer";
 #endif
+#ifdef CA_HAVE_SCNET
+    list += ",scnet";
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    list += ",mini-bs-roformer";
+#endif
 #ifdef CA_HAVE_CREPE
     list += ",crepe";
 #endif
@@ -5173,6 +5332,9 @@ CA_EXPORT int crispasr_session_available_backends(char* out_csv, int out_cap) {
 #endif
 #ifdef CA_HAVE_RVC_SVC
     list += ",rvc-svc";
+#endif
+#ifdef CA_HAVE_MEANVC2
+    list += ",meanvc2";
 #endif
 #ifdef CA_HAVE_KYUTAI
     list += ",kyutai-stt";
@@ -5587,6 +5749,7 @@ static std::string ca_iso_to_english_lang(const std::string& code) {
 // Internal single-pass transcribe (used by best-of-N wrapper below).
 static crispasr_session_result* transcribe_single(crispasr_session* s, const float* pcm, int n_samples,
                                                   const char* language);
+static void session_apply_max_new_tokens(crispasr_session* s, int n);
 
 // Long-audio auto-chunking for the session API (fix/session-long-audio).
 //
@@ -5610,19 +5773,35 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
                                                      const char* language) {
     const int SR = 16000;
     bool enabled = true;
-    if (const char* e = getenv("CRISPASR_SESSION_AUTOCHUNK"))
+    if (s->autochunk_enabled >= 0) {
+        enabled = (s->autochunk_enabled != 0);
+    } else if (const char* e = getenv("CRISPASR_SESSION_AUTOCHUNK")) {
         enabled = atoi(e) != 0;
+    }
     bool perbackend = false;
     if (const char* e = getenv("CRISPASR_SESSION_PERBACKEND_CHUNK"))
         perbackend = atoi(e) != 0;
     int chunk_s = core_session::session_default_chunk_seconds(s->backend, perbackend);
-    if (const char* e = getenv("CRISPASR_SESSION_CHUNK_SECONDS"))
+    if (s->autochunk_seconds > 0) {
+        chunk_s = s->autochunk_seconds;
+    } else if (const char* e = getenv("CRISPASR_SESSION_CHUNK_SECONDS")) {
         chunk_s = std::max(5, atoi(e));
+    }
 
     const bool already_chunking = (s->parakeet_force_chunk_seconds >= 0);
     if (!core_session::session_autochunk_applicable(enabled, s->backend, n_samples, SR, chunk_s, s->return_logits,
-                                                    already_chunking))
+                                                    already_chunking)) {
+        if (s->max_new_tokens_per_second > 0.0f) {
+            const int saved_tokens = s->max_new_tokens;
+            session_apply_max_new_tokens(s, core_session::compute_piece_max_tokens(s->max_new_tokens_per_second,
+                                                                                   s->max_new_tokens_min, n_samples, SR,
+                                                                                   saved_tokens));
+            crispasr_session_result* r = transcribe_single(s, pcm, n_samples, language);
+            session_apply_max_new_tokens(s, saved_tokens);
+            return r;
+        }
         return transcribe_single(s, pcm, n_samples, language);
+    }
 
     auto ranges =
         audio_chunking::split_at_energy_minima(pcm, (size_t)n_samples, (size_t)chunk_s * SR, (size_t)(5 * SR));
@@ -5630,15 +5809,34 @@ static crispasr_session_result* transcribe_autochunk(crispasr_session* s, const 
     // backends hallucinate on it). No-op for a single range.
     if (audio_chunking::speechless_gate_enabled())
         ranges = audio_chunking::drop_speechless_ranges(pcm, (size_t)n_samples, ranges, (size_t)(SR / 10));
-    if (ranges.size() == 1 && ranges[0].first == 0 && (int)ranges[0].second == n_samples)
+    if (ranges.size() == 1 && ranges[0].first == 0 && (int)ranges[0].second == n_samples) {
+        if (s->max_new_tokens_per_second > 0.0f) {
+            const int saved_tokens = s->max_new_tokens;
+            session_apply_max_new_tokens(s, core_session::compute_piece_max_tokens(s->max_new_tokens_per_second,
+                                                                                   s->max_new_tokens_min, n_samples, SR,
+                                                                                   saved_tokens));
+            crispasr_session_result* r = transcribe_single(s, pcm, n_samples, language);
+            session_apply_max_new_tokens(s, saved_tokens);
+            return r;
+        }
         return transcribe_single(s, pcm, n_samples, language);
+    }
     if (ranges.empty()) // every slice was digital silence: nothing to transcribe
         return new crispasr_session_result();
 
     auto* merged = new crispasr_session_result();
     for (const auto& range : ranges) {
         const size_t b = range.first, e = range.second;
+        const int saved_tokens = s->max_new_tokens;
+        if (s->max_new_tokens_per_second > 0.0f) {
+            session_apply_max_new_tokens(s, core_session::compute_piece_max_tokens(s->max_new_tokens_per_second,
+                                                                                   s->max_new_tokens_min, (int)(e - b),
+                                                                                   SR, saved_tokens));
+        }
         crispasr_session_result* part = transcribe_single(s, pcm + b, (int)(e - b), language);
+        if (s->max_new_tokens_per_second > 0.0f) {
+            session_apply_max_new_tokens(s, saved_tokens);
+        }
         if (!part)
             continue;
         if (merged->backend.empty())
@@ -6311,6 +6509,13 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
             wparams.i_start_rule = s->grammar_root_rule_id;
             wparams.grammar_penalty = s->grammar_penalty;
             wparams.grammar_strict = s->grammar_strict;
+        }
+
+        if (s->audio_ctx > 0) {
+            wparams.audio_ctx = s->audio_ctx;
+        }
+        if (s->max_new_tokens > 0) {
+            wparams.max_tokens = s->max_new_tokens;
         }
 
         // Set progress callback — writes to the module-level atomic so
@@ -7138,8 +7343,12 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
                     assistant_prefill = "language " + ca_iso_to_english_lang(eff_lang) + "<asr_text>";
             }
         }
+        // Like VibeVoice, opt in to using session hotwords as free-form context.
+        const char* context_env = getenv("CRISPASR_QWEN3_HOTWORDS_AS_CONTEXT");
+        const bool hotwords_as_context = qwen3_system_hotwords && context_env && atoi(context_env) != 0;
         std::string text = core_qwen3_prompt::build(N_enc, sys_instruction, s->ask, assistant_prefill,
-                                                    qwen3_system_hotwords ? s->hotwords : "");
+                                                    qwen3_system_hotwords && !hotwords_as_context ? s->hotwords : "",
+                                                    hotwords_as_context ? s->hotwords : "");
         if (raon) { // RaonPipeline.stt; --ask replaces the instruction
             const std::string eff_lang = lang_set ? lang : s->source_language;
             static bool warned = false;
@@ -8435,6 +8644,16 @@ static crispasr_session_result* transcribe_single(crispasr_session* s, const flo
             // #292: forward the session's max_new_tokens (crispasr_session_set_max_new_tokens).
             // <= 0 keeps the backend's 1024 default, matching the CLI adapter.
             moss_diarize_set_max_new_tokens(s->moss_diarize_ctx, s->max_new_tokens);
+            // #564: beam width and sampling, matching the CLI adapter.
+            moss_diarize_set_beam_size(s->moss_diarize_ctx, s->beam_size);
+            {
+                float t = s->temperature;
+                if (s->do_sample == 0)
+                    t = 0.0f;
+                else if (s->do_sample == 1 && !(t > 0.0f))
+                    t = 1.0f;
+                moss_diarize_set_sampling(s->moss_diarize_ctx, t, s->top_k, s->top_p, s->seed);
+            }
             // Language hint not auto-injected — model auto-detects language.
             // Only inject when explicitly set by the caller (not LID-resolved).
             text = moss_diarize_transcribe(s->moss_diarize_ctx, pcm, n_samples);
@@ -8961,6 +9180,42 @@ struct crispasr_align_result {
     std::vector<CrispasrAlignedWord> words;
 };
 
+struct crispasr_ultra_align_result {
+    std::vector<CrispasrUltraAlignedWord> words;
+};
+
+CA_EXPORT crispasr_ultra_align_result* crispasr_align_words_ultra_abi(const char* aligner_model, const char* head_model,
+                                                                      const char* transcript, const float* samples,
+                                                                      int32_t n_samples, int32_t n_threads) {
+    if (!aligner_model || !head_model || !transcript || !samples || n_samples <= 0)
+        return nullptr;
+    try {
+        auto result = std::make_unique<crispasr_ultra_align_result>();
+        if (!crispasr_align_words_ultra(aligner_model, head_model, transcript, samples, n_samples, n_threads,
+                                        result->words))
+            return nullptr;
+        return result.release();
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+CA_EXPORT int crispasr_ultra_align_result_n_words(const crispasr_ultra_align_result* r) {
+    return r ? static_cast<int>(r->words.size()) : 0;
+}
+CA_EXPORT const char* crispasr_ultra_align_result_word_text(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].text.c_str() : "";
+}
+CA_EXPORT double crispasr_ultra_align_result_word_start_ms(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].start_ms : 0.0;
+}
+CA_EXPORT double crispasr_ultra_align_result_word_end_ms(const crispasr_ultra_align_result* r, int i) {
+    return r && i >= 0 && static_cast<size_t>(i) < r->words.size() ? r->words[i].end_ms : 0.0;
+}
+CA_EXPORT void crispasr_ultra_align_result_free(crispasr_ultra_align_result* r) {
+    delete r;
+}
+
 CA_EXPORT crispasr_align_result* crispasr_align_words_abi(const char* aligner_model, const char* transcript,
                                                           const float* samples, int32_t n_samples, int64_t t_offset_cs,
                                                           int32_t n_threads) {
@@ -9137,9 +9392,10 @@ CA_EXPORT int crispasr_registry_list_backends_abi(char* out_csv, int32_t out_cap
 CA_EXPORT int crispasr_backend_caps_abi(const char* backend, char* out_csv, int32_t out_cap) {
     if (!backend || !out_csv || out_cap <= 0)
         return -1;
+    const std::string runtime = core_backend::canonical_runtime_name(backend);
     for (int i = 0; i < core_backend_caps::k_backend_caps_count; ++i) {
         const auto& e = core_backend_caps::k_backend_caps[i];
-        if (std::strcmp(e.name, backend) != 0)
+        if (runtime != e.name)
             continue;
         const size_t n = std::strlen(e.caps_csv);
         if ((int)n + 1 > out_cap)
@@ -9402,6 +9658,25 @@ CA_EXPORT int crispasr_session_set_parakeet_att_context(crispasr_session* s, int
 #ifdef CA_HAVE_PARAKEET
     if (s->parakeet_ctx && left != INT_MIN && right != INT_MIN)
         parakeet_set_att_context(s->parakeet_ctx, left, right);
+#endif
+    return 0;
+}
+
+CA_EXPORT int crispasr_session_set_audio_ctx(crispasr_session* s, int audio_ctx) {
+    if (!s || audio_ctx < 0)
+        return -1;
+    s->audio_ctx = audio_ctx;
+    return 0;
+}
+
+CA_EXPORT int crispasr_session_set_hikari_refresh_stride(crispasr_session* s, int stride) {
+    if (!s || stride < 0)
+        return -1;
+    s->hikari_refresh_stride = stride;
+#ifdef CA_HAVE_HIKARI
+    if (s->hikari_ctx) {
+        hikari_set_refresh_stride(s->hikari_ctx, stride);
+    }
 #endif
     return 0;
 }
@@ -10587,6 +10862,17 @@ static float* crispasr_session_synthesize_raw_impl(crispasr_session* s, const ch
         return pcm;
     }
 #endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx) {
+        if (s->max_new_tokens > 0)
+            arktts_set_max_new_tokens(s->arktts_ctx, s->max_new_tokens);
+        int n = 0;
+        float* pcm = arktts_synthesize(s->arktts_ctx, text, &n);
+        if (out_n_samples)
+            *out_n_samples = n;
+        return pcm;
+    }
+#endif
 #ifdef CA_HAVE_CONFUCIUS4_TTS
 #ifdef CA_HAVE_BT2_TTS
     if (s->bt2_ctx) {
@@ -11295,6 +11581,21 @@ static float* crispasr_session_speech_to_speech_impl(crispasr_session* s, const 
         return pcm;
     }
 #endif
+#ifdef CA_HAVE_MEANVC2
+    if (s->meanvc2_ctx) {
+        int n = 0;
+        float* pcm = meanvc2_convert(s->meanvc2_ctx, in_samples, n_in_samples, &n);
+        if (!pcm || n <= 0) {
+            s->last_synth_error = "MeanVC2 voice conversion produced no audio";
+            if (pcm)
+                meanvc2_free_audio(pcm);
+            return nullptr;
+        }
+        if (out_n_samples)
+            *out_n_samples = n;
+        return pcm;
+    }
+#endif
 
     s->last_synth_error = "backend '" + s->backend + "' does not support speech-to-speech";
     return nullptr;
@@ -11612,8 +11913,14 @@ CA_EXPORT crispasr_stream* crispasr_session_stream_open(crispasr_session* s, int
         return w;
     }
 #endif
-    if (s->whisper_ctx)
-        return crispasr_stream_open(s->whisper_ctx, n_threads, step_ms, length_ms, keep_ms, language, translate);
+    if (s->whisper_ctx) {
+        crispasr_stream* st =
+            crispasr_stream_open(s->whisper_ctx, n_threads, step_ms, length_ms, keep_ms, language, translate);
+        if (st) {
+            st->audio_ctx = s->audio_ctx;
+        }
+        return st;
+    }
 #if __has_include("kyutai_stt.h")
     if (s->kyutai_ctx) {
         // Chunked-batch over a rolling window — see PLAN #62c.
@@ -11696,6 +12003,80 @@ CA_EXPORT crispasr_stream* crispasr_session_stream_open(crispasr_session* s, int
         return w;
     }
 #endif
+#ifdef CA_HAVE_HIKARI
+    if (s->hikari_ctx) {
+        (void)n_threads;
+        (void)keep_ms;
+        (void)step_ms;
+        (void)length_ms;
+        const std::string tl = language ? language : s->target_language;
+        const bool tr = translate || (!tl.empty() && tl != "en" && tl != "auto");
+        hikari_set_task(s->hikari_ctx, tr ? 1 : 0, (!tl.empty() && tl != "auto") ? tl.c_str() : "en");
+        if (s->hikari_refresh_stride >= 0) {
+            hikari_set_refresh_stride(s->hikari_ctx, s->hikari_refresh_stride);
+        }
+        hikari_stream_reset(s->hikari_ctx);
+        if (s->hikari_vad) {
+            float z = 0.0f;
+            whisper_vad_detect_speech(s->hikari_vad, &z, 0);
+        }
+        auto* w = new crispasr_stream();
+        auto hc = s->hikari_ctx;
+        w->append = [w, hc](const float* pcm, int n, bool flush) {
+            int rc = 0;
+            if (n > 0 && pcm) {
+                rc = hikari_stream_push(hc, pcm, n);
+            }
+            if (flush) {
+                rc = hikari_stream_flush(hc);
+            }
+            if (rc < 0)
+                return -2;
+            char* txt = hikari_stream_text(hc);
+            std::string text_str = txt ? txt : "";
+            if (txt)
+                free(txt);
+            return crispasr_stream_publish(w, text_str);
+        };
+        return w;
+    }
+#endif
+#ifdef CA_HAVE_PARAKEET
+    if (s->parakeet_ctx) {
+        (void)n_threads;
+        (void)language;
+        (void)translate;
+        auto* w = new crispasr_stream();
+        auto pc = s->parakeet_ctx;
+        auto state = std::make_shared<std::vector<float>>();
+        const int step_samples = (step_ms > 0 ? step_ms : 1000) * 16;
+        const int length_samples = (length_ms > 0 ? length_ms : 8000) * 16;
+        auto pending = std::make_shared<std::vector<float>>();
+        w->append = [w, pc, state, pending, step_samples, length_samples](const float* pcm, int n, bool flush) {
+            if (n > 0 && pcm) {
+                pending->insert(pending->end(), pcm, pcm + n);
+            }
+            if ((int)pending->size() < step_samples && !flush) {
+                return 0;
+            }
+            state->insert(state->end(), pending->begin(), pending->end());
+            pending->clear();
+            if ((int)state->size() > length_samples) {
+                const int drop = (int)state->size() - length_samples;
+                state->erase(state->begin(), state->begin() + drop);
+            }
+            if (state->empty())
+                return 0;
+            parakeet_result* pr = parakeet_transcribe_ex(pc, state->data(), (int)state->size(), 0);
+            if (!pr)
+                return -2;
+            std::string text = pr->text ? pr->text : "";
+            parakeet_result_free(pr);
+            return crispasr_stream_publish(w, text);
+        };
+        return w;
+    }
+#endif
     return nullptr;
 }
 
@@ -11726,6 +12107,26 @@ CA_EXPORT int crispasr_session_separate(crispasr_session* s, const float* pcm_st
         return s->mbr_last_result ? s->mbr_last_result->n_sources : -1;
     }
 #endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_ctx) {
+        if (s->scnet_last_result) {
+            scnet_result_free(s->scnet_last_result);
+            s->scnet_last_result = nullptr;
+        }
+        s->scnet_last_result = scnet_separate(s->scnet_ctx, pcm_stereo, n_samples, /*in_channels=*/2);
+        return s->scnet_last_result ? s->scnet_last_result->n_sources : -1;
+    }
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_ctx) {
+        if (s->mini_bsr_last_result) {
+            mini_bs_roformer_result_free(s->mini_bsr_last_result);
+            s->mini_bsr_last_result = nullptr;
+        }
+        s->mini_bsr_last_result = mini_bs_roformer_separate(s->mini_bsr_ctx, pcm_stereo, n_samples, /*in_channels=*/2);
+        return s->mini_bsr_last_result ? s->mini_bsr_last_result->n_sources : -1;
+    }
+#endif
     return -1;
 }
 
@@ -11740,6 +12141,14 @@ CA_EXPORT int crispasr_session_separate_n_stems(crispasr_session* s) {
     if (s->mbr_last_result)
         return s->mbr_last_result->n_sources;
 #endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_last_result)
+        return s->scnet_last_result->n_sources;
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_last_result)
+        return s->mini_bsr_last_result->n_sources;
+#endif
     return 0;
 }
 
@@ -11753,6 +12162,14 @@ CA_EXPORT const char* crispasr_session_separate_stem_name(crispasr_session* s, i
 #ifdef CA_HAVE_MEL_BAND_ROFORMER
     if (s->mbr_last_result && stem_idx >= 0 && stem_idx < s->mbr_last_result->n_sources)
         return s->mbr_last_result->source_names[stem_idx];
+#endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_last_result && stem_idx >= 0 && stem_idx < s->scnet_last_result->n_sources)
+        return s->scnet_last_result->source_names[stem_idx];
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_last_result && stem_idx >= 0 && stem_idx < s->mini_bsr_last_result->n_sources)
+        return s->mini_bsr_last_result->source_names[stem_idx];
 #endif
     return nullptr;
 }
@@ -11774,6 +12191,20 @@ CA_EXPORT const float* crispasr_session_separate_stem(crispasr_session* s, int s
         return s->mbr_last_result->sources[stem_idx];
     }
 #endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_last_result && stem_idx >= 0 && stem_idx < s->scnet_last_result->n_sources) {
+        if (out_n_samples)
+            *out_n_samples = s->scnet_last_result->n_samples;
+        return s->scnet_last_result->sources[stem_idx];
+    }
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_last_result && stem_idx >= 0 && stem_idx < s->mini_bsr_last_result->n_sources) {
+        if (out_n_samples)
+            *out_n_samples = s->mini_bsr_last_result->n_samples;
+        return s->mini_bsr_last_result->sources[stem_idx];
+    }
+#endif
     if (out_n_samples)
         *out_n_samples = 0;
     return nullptr;
@@ -11789,6 +12220,14 @@ CA_EXPORT int crispasr_session_separate_sample_rate(crispasr_session* s) {
 #ifdef CA_HAVE_MEL_BAND_ROFORMER
     if (s->mbr_ctx)
         return mel_band_roformer_sample_rate(s->mbr_ctx);
+#endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_ctx)
+        return scnet_sample_rate(s->scnet_ctx);
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_ctx)
+        return mini_bs_roformer_sample_rate(s->mini_bsr_ctx);
 #endif
     return 0;
 }
@@ -12602,6 +13041,10 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
     if (s->miotts_ctx)
         miotts_free(s->miotts_ctx);
 #endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx)
+        arktts_free(s->arktts_ctx);
+#endif
 #ifdef CA_HAVE_CONFUCIUS4_TTS
     if (s->confucius4_ctx)
         confucius4_tts_free(s->confucius4_ctx);
@@ -12662,11 +13105,27 @@ CA_EXPORT void crispasr_session_close(crispasr_session* s) {
     if (s->mbr_ctx)
         mel_band_roformer_free(s->mbr_ctx);
 #endif
+#ifdef CA_HAVE_SCNET
+    if (s->scnet_last_result)
+        scnet_result_free(s->scnet_last_result);
+    if (s->scnet_ctx)
+        scnet_free(s->scnet_ctx);
+#endif
+#ifdef CA_HAVE_MINI_BS_ROFORMER
+    if (s->mini_bsr_last_result)
+        mini_bs_roformer_result_free(s->mini_bsr_last_result);
+    if (s->mini_bsr_ctx)
+        mini_bs_roformer_free(s->mini_bsr_ctx);
+#endif
 #ifdef CA_HAVE_RVC_SVC
     if (s->rvc_last)
         rvc_svc_result_free(s->rvc_last);
     if (s->rvc_ctx)
         rvc_svc_free(s->rvc_ctx);
+#endif
+#ifdef CA_HAVE_MEANVC2
+    if (s->meanvc2_ctx)
+        meanvc2_free(s->meanvc2_ctx);
 #endif
 #ifdef CA_HAVE_BTC_CHORDS
     if (s->btc_ctx)
@@ -13318,6 +13777,13 @@ CA_EXPORT int crispasr_session_set_temperature(crispasr_session* s, float temper
         touched++;
     }
 #endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx) {
+        arktts_set_temperature(s->arktts_ctx, temperature);
+        arktts_set_seed(s->arktts_ctx, seed);
+        touched++;
+    }
+#endif
 #ifdef CA_HAVE_CANARY
     if (s->canary_ctx) {
         canary_set_temperature(s->canary_ctx, temperature, seed);
@@ -13431,6 +13897,10 @@ CA_EXPORT int crispasr_session_set_temperature(crispasr_session* s, float temper
         touched++;
     }
 #endif
+#ifdef CA_HAVE_MOSS_DIARIZE
+    if (s->moss_diarize_ctx)
+        touched++; // read at transcribe time (#564)
+#endif
     return touched > 0 ? 0 : -2;
 }
 
@@ -13449,6 +13919,12 @@ CA_EXPORT int crispasr_session_set_tts_seed(crispasr_session* s, uint64_t seed) 
 #ifdef CA_HAVE_MIOTTS
     if (s->miotts_ctx) {
         miotts_set_seed(s->miotts_ctx, seed);
+        touched++;
+    }
+#endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx) {
+        arktts_set_seed(s->arktts_ctx, seed);
         touched++;
     }
 #endif
@@ -13751,11 +14227,16 @@ CA_EXPORT int crispasr_session_set_g2p_dict(crispasr_session* s, const char* sou
     return 0;
 }
 
-// Set the top-p nucleus-sampling threshold. Honoured by chatterbox, tada and dia.
+// Set the top-p nucleus-sampling threshold. Honoured by chatterbox, tada, dia and moss-diarize.
 CA_EXPORT int crispasr_session_set_top_p(crispasr_session* s, float top_p) {
     if (!s)
         return -1;
+    s->top_p = top_p;
     int touched = 0;
+#ifdef CA_HAVE_MOSS_DIARIZE
+    if (s->moss_diarize_ctx)
+        touched++; // read at transcribe time (#564)
+#endif
 #ifdef CA_HAVE_DIA
     if (s->dia_tts_ctx) {
         dia_tts_set_top_p(s->dia_tts_ctx, top_p);
@@ -13812,11 +14293,16 @@ CA_EXPORT int crispasr_session_set_repetition_penalty(crispasr_session* s, float
     return touched > 0 ? 0 : -2;
 }
 
-// Set the top-k sampling cutoff (0 = disabled). Honoured by tada and dia.
+// Set the top-k sampling cutoff (0 = disabled). Honoured by tada, dia and moss-diarize.
 CA_EXPORT int crispasr_session_set_top_k(crispasr_session* s, int top_k) {
     if (!s)
         return -1;
+    s->top_k = top_k;
     int touched = 0;
+#ifdef CA_HAVE_MOSS_DIARIZE
+    if (s->moss_diarize_ctx)
+        touched++; // read at transcribe time (#564)
+#endif
 #ifdef CA_HAVE_DIA
     if (s->dia_tts_ctx) {
         dia_tts_set_top_k(s->dia_tts_ctx, top_k);
@@ -13832,11 +14318,16 @@ CA_EXPORT int crispasr_session_set_top_k(crispasr_session* s, int top_k) {
     return touched > 0 ? 0 : -2;
 }
 
-// Enable/disable sampling (0 = greedy). Honoured by tada.
+// Enable/disable sampling (0 = greedy). Honoured by tada and moss-diarize.
 CA_EXPORT int crispasr_session_set_do_sample(crispasr_session* s, int enable) {
     if (!s)
         return -1;
+    s->do_sample = enable != 0 ? 1 : 0;
     int touched = 0;
+#ifdef CA_HAVE_MOSS_DIARIZE
+    if (s->moss_diarize_ctx)
+        touched++; // read at transcribe time (#564)
+#endif
 #ifdef CA_HAVE_TADA
     if (s->tada_ctx) {
         tada_set_do_sample(s->tada_ctx, enable != 0);
@@ -13978,9 +14469,9 @@ CA_EXPORT int crispasr_session_set_best_of(crispasr_session* s, int n) {
     return 0;
 }
 
-CA_EXPORT int crispasr_session_set_max_new_tokens(crispasr_session* s, int n) {
+static void session_apply_max_new_tokens(crispasr_session* s, int n) {
     if (!s)
-        return -1;
+        return;
     s->max_new_tokens = n > 0 ? n : 0;
 #ifdef CA_HAVE_BT2_TTS
     if (s->bt2_ctx)
@@ -14002,6 +14493,32 @@ CA_EXPORT int crispasr_session_set_max_new_tokens(crispasr_session* s, int n) {
     if (s->dia_tts_ctx)
         dia_tts_set_max_tokens(s->dia_tts_ctx, s->max_new_tokens);
 #endif
+#ifdef CA_HAVE_ARKTTS
+    if (s->arktts_ctx)
+        arktts_set_max_new_tokens(s->arktts_ctx, s->max_new_tokens);
+#endif
+}
+
+CA_EXPORT int crispasr_session_set_max_new_tokens(crispasr_session* s, int n) {
+    if (!s)
+        return -1;
+    session_apply_max_new_tokens(s, n);
+    return 0;
+}
+
+CA_EXPORT int crispasr_session_set_autochunk(crispasr_session* s, int enabled, int chunk_seconds) {
+    if (!s)
+        return -1;
+    s->autochunk_enabled = enabled >= 0 ? (enabled != 0 ? 1 : 0) : -1;
+    s->autochunk_seconds = chunk_seconds > 0 ? chunk_seconds : 0;
+    return 0;
+}
+
+CA_EXPORT int crispasr_session_set_max_new_tokens_per_second(crispasr_session* s, float rate, int minimum) {
+    if (!s)
+        return -1;
+    s->max_new_tokens_per_second = rate > 0.0f ? rate : 0.0f;
+    s->max_new_tokens_min = minimum > 0 ? minimum : 0;
     return 0;
 }
 

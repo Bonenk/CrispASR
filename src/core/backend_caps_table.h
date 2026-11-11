@@ -24,6 +24,8 @@ struct BackendCaps {
 
 static const BackendCaps k_backend_caps[] = {
     {"ark-asr", 1582592u, "beam-search,flash-attn,auto-download"},
+    {"arktts", 73984u, "temperature,auto-download,tts"},
+    {"audio8-tts", 73984u, "temperature,auto-download,tts"},
     {"bananamind-tts", 65536u, "tts"},
     {"bark", 205056u, "temperature,auto-download,tts,voice-cloning"},
     {"bark-tts", 205056u, "temperature,auto-download,tts,voice-cloning"},
@@ -106,6 +108,7 @@ static const BackendCaps k_backend_caps[] = {
     {"m2m100-wmt21", 12832u, "translate,beam-search,src-tgt-language,auto-download"},
     {"madlad", 12832u, "translate,beam-search,src-tgt-language,auto-download"},
     {"marian", 4640u, "translate,beam-search,src-tgt-language"},
+    {"meanvc2", 3153920u, "auto-download,s2s"},
     {"mega-asr", 32618u,
      "timestamps-ctc,token-confidence,translate,diarize,temperature,beam-search,flash-attn,punctuation-toggle,src-tgt-"
      "language,auto-download,parallel-processors"},
@@ -114,6 +117,7 @@ static const BackendCaps k_backend_caps[] = {
     {"mimo-asr", 272218u,
      "timestamps-ctc,token-confidence,language-detect,diarize,temperature,beam-search,flash-attn,punctuation-native,"
      "auto-download"},
+    {"mini-bs-roformer", 5251072u, "auto-download,separate"},
     {"mini-omni2", 2171136u, "temperature,auto-download,tts,s2s"},
     {"miotts", 73984u, "temperature,auto-download,tts"},
     {"moonshine", 12106u,
@@ -127,7 +131,7 @@ static const BackendCaps k_backend_caps[] = {
      "timestamps-ctc,token-confidence,diarize,temperature,beam-search,flash-attn,punctuation-toggle,auto-download"},
     {"moonshine-tiny-de-phreak87-onnx", 270336u, "punctuation-native,auto-download"},
     {"moss-audio", 271104u, "temperature,beam-search,punctuation-native,auto-download"},
-    {"moss-diarize", 270913u, "timestamps-native,diarize,beam-search,punctuation-native,auto-download"},
+    {"moss-diarize", 271169u, "timestamps-native,diarize,temperature,beam-search,punctuation-native,auto-download"},
     {"moss-transcribe", 270848u, "beam-search,punctuation-native,auto-download"},
     {"moss-tts", 206080u, "temperature,flash-attn,auto-download,tts,voice-cloning"},
     {"moss-tts-local", 206080u, "temperature,flash-attn,auto-download,tts,voice-cloning"},
@@ -185,6 +189,7 @@ static const BackendCaps k_backend_caps[] = {
      "timestamps-native,word-timestamps,token-confidence,diarize,temperature,beam-search,flash-attn,punctuation-toggle,"
      "auto-download,parallel-processors"},
     {"rvc-svc", 8192u, "auto-download"},
+    {"scnet", 5242880u, "separate"},
     {"sensevoice", 11346u, "timestamps-ctc,language-detect,diarize,flash-attn,punctuation-toggle,auto-download"},
     {"sesame", 73984u, "temperature,auto-download,tts"},
     {"sidon", 2097152u, "s2s"},

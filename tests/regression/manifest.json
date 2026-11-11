@@ -3,8 +3,8 @@
   "version": 1,
   "fixtures": {
     "repo": "cstr/crispasr-regression-fixtures",
-    "revision": "cb678dfd4806778aa55c39fe7b7a710a54cdc153",
-    "_note": "Pinned. To re-bake, run `tools/kaggle-regression.py` with MODE=rebake UPLOAD=1; the new commit SHA gets pasted here as a reviewable diff. Previous: 99f005d59a0f7f4915dea5faea4d2e17b2120268 (2026-05-17). Bumped 2026-05-25 after Kaggle rebake v13 published 9 ref archives — adds parakeet-tdt-1.1b, parakeet-tdt_ctc-1.1b, parakeet-rnnt-0.6b, parakeet-rnnt-1.1b (all NEW from handover-prompts/extend-coverage-via-kaggle.md realistic goal); refreshes canary-1b-v2, moonshine-tiny/base, parakeet-tdt-0.6b-{en,ja}. Bumped 2026-09-27 from b61b03014b: adds sensevoice-small, paraformer-zh, funasr-nano jfk_11s refs (copied from the #436 final rebake in the dataset repo of the same name). Nothing removed. Bumped 2026-09-28 from e5781ed4f8: Kaggle rebake batches 4-6 (parakeet-tdt-0.6b-en, parakeet-tdt_ctc-1.1b, granite-speech-4.1-2b, qwen3-asr-0.6b, kyutai-stt-1b, mini-omni2, nemotron-3.5-asr-streaming-0.6b, wav2vec2-xlsr-en, hubert-large, data2vec-base, omniasr-ctc-1b-v2, fastconformer-ctc-large). Bumped 2026-09-28 from cafce827fc: adds cohere-transcribe/jfk_11s/ref.gguf (fresh rebake). Bumped 2026-09-30 from fe509cca: adds Phonon-2 JFK and LibriSpeech reference/audio fixtures only; no existing fixture changed. Bumped 2026-10-01 from cf16f45941: adds independent Index-Echo 2B CPU F32-tower/BF16-decoder JFK, Chinese and partial-hop stage/cache references; no existing fixture changed. Bumped 2026-10-01 from 0f4ac3b0c0: adds separate explicitly F32-decoder Index-Echo diagnostic refs and both source full-pipeline captures/dtype audit; original mixed-precision refs unchanged. Bumped 2026-10-02: corrected independent original-generation 9B F32 stage/cache references, complete natural Chinese-context F32 file oracle and pinned real Piper roundtrip WAVs. Existing 2B and other backend fixtures retained; rejected stress remains separate."
+    "revision": "70853acda3351e3456f7ed53bd5845a221a6de69",
+    "_note": "Pinned. To re-bake, run `tools/kaggle-regression.py` with MODE=rebake UPLOAD=1; the new commit SHA gets pasted here as a reviewable diff. Previous: cb678dfd4806778aa55c39fe7b7a710a54cdc153 (2026-10-02). Bumped 2026-10-30: adds meanvc2 and miocodec JFK 11s reference fixtures (audio.wav + ref.gguf); existing backend fixtures unchanged."
   },
   "backends": [
     {
@@ -447,7 +447,16 @@
       },
       "sample": "samples/jfk.wav",
       "expected_transcript": "ANd so, my fellow Americans, ask not what your country can do for you.. ASk what you can do for your country..",
-      "expected_transcript_source": "captured 2026-06-15 Kaggle T4 GPU ($KAGGLE_ACCOUNT) with --codec-model mimo-tokenizer-q4_k"
+      "expected_transcript_source": "captured 2026-06-15 Kaggle T4 GPU ($KAGGLE_ACCOUNT) with --codec-model mimo-tokenizer-q4_k",
+      "asr_extra_files": [
+        {
+          "repo": "cstr/mimo-tokenizer-GGUF",
+          "revision": "fa380f4c49a8e8c62c02c00d0da5e263fc5b0dcf",
+          "file": "mimo-tokenizer-q4_k.gguf",
+          "arg": "--codec-model"
+        }
+      ],
+      "_asr_extra_files_note": "The expected transcript was captured with --codec-model mimo-tokenizer-q4_k; without it the CLI exits 13 (tokenizer not found)."
     },
     {
       "name": "mimo-audio-tokenizer",
@@ -464,7 +473,11 @@
       },
       "sample": "samples/jfk.wav",
       "expected_transcript": "RVQ codes output — regression by codes-hash, not transcript",
-      "expected_transcript_source": "tokenizer outputs 8-channel RVQ codes; transcript field N/A"
+      "expected_transcript_source": "tokenizer outputs 8-channel RVQ codes; transcript field N/A",
+      "probe": "codes",
+      "probe_match_min": 0.99,
+      "_probe_note": "crispasr-model-probe codes prints the 8-channel RVQ codes for the sample; gate exact-match fraction >= probe_match_min vs the pinned code file.",
+      "probe_expected_codes": "tests/regression/pins/mimo-audio-tokenizer-jfk-codes.json"
     },
     {
       "name": "lid-cld3-f16",
@@ -482,7 +495,10 @@
       "sample": "samples/jfk.wav",
       "_sample_note": "Audio arg is ignored by the lid-cld3 backend; the LID_TEXT env var carries the actual input. samples/jfk.wav is a placeholder so the existing rebake harness doesn't need a special-case for text-LID backends.",
       "expected_transcript": "en",
-      "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)"
+      "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)",
+      "lid_mode": "text",
+      "lid_text": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+      "_lid_note": "Text LID via crispasr-lid --text lid_text; gates the top-1 label."
     },
     {
       "name": "titanet-large",
@@ -500,7 +516,12 @@
       "sample": "samples/jfk.wav",
       "_sample_note": "Single speaker utterance for embedding capture; the per-speaker 192-D vector is what gets dumped.",
       "expected_transcript": "192-dim speaker embedding (regression by L2 norm + cosine)",
-      "expected_transcript_source": "titanet outputs embeddings, not transcripts — regression uses embedding similarity"
+      "expected_transcript_source": "titanet outputs embeddings, not transcripts — regression uses embedding similarity",
+      "probe": "embedding",
+      "probe_cos_min": 0.999,
+      "_probe_note": "crispasr-model-probe embedding prints the 192-d TitaNet embedding of the sample; gate cosine >= probe_cos_min and |norm ratio-1| <= 1% vs probe_expected_embedding (captured on the GH ubuntu-latest CPU runner).",
+      "probe_expected_embedding": [-0.01422656, 0.07284123, 0.03919667, 0.07282018, 0.01312586, 0.06208214, -0.03553401, 0.08949526, 0.0151472, 0.03934078, 0.1119483, 0.0336715, 0.1317791, -0.08692908, -0.09264721, 0.09009522, 0.0293401, 0.06047769, -0.09956479, 0.1094832, -0.04562634, -0.1086986, -0.101505, 0.02803766, -0.02005209, 0.07275987, 0.1006045, -0.04965804, 0.09347182, 0.01395601, 0.05445845, 0.04393103, -0.01209165, -0.08222275, 0.1656468, -0.04181299, -0.02701076, 0.02192929, 0.0822707, -0.08864183, -0.05947656, 0.1528473, 0.005989311, -0.03159685, -0.0175444, -0.116137, 0.0572309, 0.07834741, -0.0283955, -0.07001263, 0.02721456, -0.05355395, -0.04077581, -0.04837242, -0.06907789, -0.130128, -0.05644364, 0.05486332, 0.05669972, 0.02327788, 0.01471411, 0.05467341, 0.03896982, 0.1012098, -0.03984438, -0.03412052, -0.05682231, 0.1104989, 0.01279585, -0.1088935, -0.04700678, 0.02501521, 0.06543048, -0.09587351, 0.04049444, 0.1197707, -0.1172514, -0.1004218, 0.03591148, -0.01228001, -0.04485241, -0.1332456, 0.2061601, -0.08587515, 0.03542951, 0.001884526, -0.0262576, 0.007676775, -0.0215656, 0.2240171, 0.06767984, -0.03598554, -0.04290619, 0.03714158, -0.01951673, -0.01603829, 0.0591598, -0.1306238, 0.09926687, 0.006712074, 0.05843726, -0.05661245, 0.0154278, 0.01253522, 0.03790955, -0.01075339, -0.006913382, -0.03071806, 0.0124645, -0.05884709, -0.1135234, -0.03874825, -0.02889632, 0.0444375, -0.05826692, 0.0297671, 0.1339543, -0.006608685, 0.09529355, -0.02451197, -0.01884506, -0.05413163, 0.01512514, 0.09967928, 0.05592154, 0.01340708, -0.05718787, -0.1129189, 0.08307953, -0.008324754, -0.06669123, 0.03945004, -0.05009897, -0.1548772, -0.08010484, 0.0238903, 0.09842946, 0.02698843, -0.02013, 0.1204715, -0.01576675, 0.06830021, -0.08381481, -0.003072568, 0.1224259, -0.05861025, 0.01177351, 0.04446897, 0.03162013, 0.04750747, -0.05377769, -0.03017358, 0.007653155, 0.1134215, -0.05241736, 0.03500234, -0.03496454, -0.08308247, 0.1466877, -0.006846811, -0.07134978, -0.04603018, 0.1346585, 0.04549057, 0.06981219, -0.08218249, -0.1518292, 0.04542426, -0.04128776, 0.1117589, 0.02162037, 0.07006564, 0.03067037, -0.04373443, -0.07330406, 0.05656385, 0.02276973, 0.0810414, -0.0449698, -0.004280314, -0.03658137, -0.02576609, 0.07376686, -0.04061755, -0.01010764, 0.1019177, 0.01840964, -0.1042904, -0.1497201, -0.06083642, -0.06896392, -0.03873007],
+      "_probe_expected_source": "captured by crispasr-model-probe on GH ubuntu-latest CPU, run 42821278216 (native regression pin, not upstream parity)"
     },
     {
       "name": "wav2vec2-xlsr-en",
@@ -559,6 +580,8 @@
     },
     {
       "name": "data2vec-base",
+      "require_exact_diff_transcript": true,
+      "transcript_tolerance": {"cer_max": 0.0, "wer_max": 0.043478260869565216},
       "backend_id": "data2vec",
       "skip_diff": false,
       "gguf": {
@@ -569,7 +592,7 @@
       },
       "sample": "samples/jfk.wav",
       "expected_transcript": "AND SO A MY FELLOW AMERICANS ASK NOT WHAT YOUR COUNTRY CAN DO FOR YOU ASK WHAT YOU CAN DO FOR YOUR COUNTRY",
-      "expected_transcript_source": "Greedy CTC decode of the existing frozen independent transformers reference, SHA256 ab4151f868b958d9461719ba8142c2f5c8f104fac2c2987539aa6f041bc7ac1a, not a native-output rebake. The original model inserts A (human WER 4.55%); this gate checks zero-WER upstream parity, not zero human WER.",
+      "expected_transcript_source": "Greedy CTC decode of the existing frozen independent transformers reference, SHA256 ab4151f868b958d9461719ba8142c2f5c8f104fac2c2987539aa6f041bc7ac1a, not a native-output rebake. The original model inserts A (human WER 4.55%); the mandatory F16 control checks zero-WER upstream parity. Q4 allows at most one word error over this 23-word reference after controlled CPU-profile testing (40735433388); the independent target is unchanged.",
       "source_model": "facebook/data2vec-audio-base-960h",
       "source_model_note": "Added 2026-09-07 to unblock the Kaggle rebake, which refused every entry with 'manifest entry has no source_model'. Taken from this model's own published GGUF card in hf_readmes/ where one exists, otherwise HEADed against the HF API before being written — a fuzzy card match had produced granite-speech-4.1-2b -> granite-speech-3.2-8b, which is wrong and was caught by printing which card each id came from.",
       "fixture_ref_path": "data2vec-base/ref.gguf",
@@ -893,7 +916,11 @@
       "sample": "samples/jfk.wav",
       "expected_transcript": "en",
       "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)",
-      "skip_diff": true
+      "skip_diff": true,
+      "lid_mode": "audio",
+      "lid_backend": "firered",
+      "lid_host_asr": "moonshine-tiny",
+      "_lid_note": "Audio LID: run_one.py runs the pinned moonshine-tiny host with -dl --lid-backend firered --lid-model <this gguf> and gates the 'LID -> language' label (moonshine has no native LID, so the label comes from this model)."
     },
     {
       "name": "silero-lid-lang95",
@@ -907,7 +934,11 @@
       "sample": "samples/jfk.wav",
       "expected_transcript": "en",
       "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)",
-      "skip_diff": true
+      "skip_diff": true,
+      "lid_mode": "audio",
+      "lid_backend": "silero",
+      "lid_host_asr": "moonshine-tiny",
+      "_lid_note": "Audio LID: run_one.py runs the pinned moonshine-tiny host with -dl --lid-backend silero --lid-model <this gguf> and gates the 'LID -> language' label (moonshine has no native LID, so the label comes from this model)."
     },
     {
       "name": "fasttext-lid176",
@@ -923,7 +954,10 @@
       "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)",
       "skip_diff": true,
       "source_model": "facebook/fasttext-language-identification",
-      "source_model_note": "Added 2026-09-07 to unblock the Kaggle rebake, which refused every entry with 'manifest entry has no source_model'. Taken from this model's own published GGUF card in hf_readmes/ where one exists, otherwise HEADed against the HF API before being written — a fuzzy card match had produced granite-speech-4.1-2b -> granite-speech-3.2-8b, which is wrong and was caught by printing which card each id came from."
+      "source_model_note": "Added 2026-09-07 to unblock the Kaggle rebake, which refused every entry with 'manifest entry has no source_model'. Taken from this model's own published GGUF card in hf_readmes/ where one exists, otherwise HEADed against the HF API before being written — a fuzzy card match had produced granite-speech-4.1-2b -> granite-speech-3.2-8b, which is wrong and was caught by printing which card each id came from.",
+      "lid_mode": "text",
+      "lid_text": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+      "_lid_note": "Text LID via crispasr-lid --text lid_text; gates the top-1 label."
     },
     {
       "name": "ecapa-lid-107",
@@ -939,7 +973,11 @@
       "expected_transcript_source": "captured 2026-06-15 VPS — LID output on JFK audio/text (expected: en)",
       "skip_diff": true,
       "source_model": "speechbrain/lang-id-voxlingua107-ecapa",
-      "source_model_note": "Added 2026-09-07 to unblock the Kaggle rebake, which refused every entry with 'manifest entry has no source_model'. Taken from this model's own published GGUF card in hf_readmes/ where one exists, otherwise HEADed against the HF API before being written — a fuzzy card match had produced granite-speech-4.1-2b -> granite-speech-3.2-8b, which is wrong and was caught by printing which card each id came from."
+      "source_model_note": "Added 2026-09-07 to unblock the Kaggle rebake, which refused every entry with 'manifest entry has no source_model'. Taken from this model's own published GGUF card in hf_readmes/ where one exists, otherwise HEADed against the HF API before being written — a fuzzy card match had produced granite-speech-4.1-2b -> granite-speech-3.2-8b, which is wrong and was caught by printing which card each id came from.",
+      "lid_mode": "audio",
+      "lid_backend": "ecapa",
+      "lid_host_asr": "moonshine-tiny",
+      "_lid_note": "Audio LID: run_one.py runs the pinned moonshine-tiny host with -dl --lid-backend ecapa --lid-model <this gguf> and gates the 'LID -> language' label (moonshine has no native LID, so the label comes from this model)."
     },
     {
       "name": "moss-audio-4b-instruct",
@@ -953,20 +991,6 @@
       "sample": "samples/jfk.wav",
       "expected_transcript": "And so, my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
       "expected_transcript_source": "captured 2026-06-15 Kaggle T4 GPU ($KAGGLE_ACCOUNT) on samples/jfk.wav",
-      "skip_diff": true
-    },
-    {
-      "name": "kugelaudio-0-open",
-      "backend_id": "kugelaudio",
-      "gguf": {
-        "repo": "cstr/kugelaudio-0-open-GGUF",
-        "revision": "f3796df6f2ab4c690f01da696a29aa7bd96a9739",
-        "file": "kugelaudio-0-open-q4_k.gguf",
-        "approx_size_mb": 5445
-      },
-      "sample": "samples/jfk.wav",
-      "expected_transcript": "TTS/audio-understanding backend — not a direct ASR transcriber; use --tts or --prompt for audio QA",
-      "expected_transcript_source": "kugelaudio outputs a TTS-only message when invoked with -f; audio understanding needs --prompt",
       "skip_diff": true
     },
     {
@@ -1019,13 +1043,13 @@
       "gguf": {
         "repo": "cstr/nemotron-3.5-asr-streaming-GGUF",
         "revision": "bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2",
-        "_revision_note": "TODO: replace with actual 40-char SHA from HF repo.",
-        "file": "nemotron-3.5-asr-streaming-0.6b-q4_k.gguf",
-        "approx_size_mb": 458
+        "_revision_note": "Immutable F16 default; SHA256 14cbc98df495d8ab452c6a4ac367136d94ab5da55e73afaa96ba4f749dd95d09; original-reference CPU/T4 qualification 2026-10-26.",
+        "file": "nemotron-3.5-asr-streaming-0.6b-f16.gguf",
+        "approx_size_mb": 1286
       },
       "sample": "samples/jfk.wav",
       "expected_transcript": "And so my fellow Americans ask not what your country can do for you. Ask what you can do for your country.",
-      "expected_transcript_source": "captured 2026-06-15 with nemotron Q4_K on samples/jfk.wav (F16 produces identical text)",
+      "expected_transcript_source": "Historical JFK transcript captured 2026-06-15 with Q4_K; retained as this clip expectation. Default now uses F16 qualified by the broader 2026-10-26 CPU/T4 original-reference controls; Q4 is rejected there.",
       "transcript_tolerance": {
         "cer_max": 0.05,
         "wer_max": 0.1
@@ -1274,7 +1298,16 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.15,
       "wer_max_note": "F5-TTS DiT flow-matching. Needs reference audio for voice cloning; without --voice uses built-in default.",
-      "voice_preset": "default"
+      "voice": {
+        "repo": "cstr/crispasr-regression-fixtures",
+        "revision": "98ba026354b6c4e6aed93550208e9c6f95e83df7",
+        "file": "pocket-tts/ref_voice_kokoro_af_heart.wav"
+      },
+      "voice_note": "Synthetic kokoro af_heart reference (not a real person), shared with pocket-tts-en; --i-have-rights satisfied synthetically.",
+      "tts_extra_args": [
+        "--i-have-rights"
+      ],
+      "tts_timeout_s": 1200
     },
     {
       "name": "parler-tts-mini-v1.1",
@@ -1289,7 +1322,7 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.2,
       "wer_max_note": "Parler TTS Mini v1.1 (~900M). T5 encoder + DAC decoder. Prompt-conditioned voice via --instruct.",
-      "voice_preset": "default"
+      "no_voice": true
     },
     {
       "name": "dia-1.6b",
@@ -1305,7 +1338,13 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.2,
       "wer_max_note": "Dia 1.6B dialogue TTS with CFG. 20% WER headroom for stochastic decode.",
-      "voice_preset": "default"
+      "voice_preset": "default",
+      "codec": {
+        "repo": "cstr/dia-1.6b-GGUF",
+        "revision": "3233fbcb32be47761d2e736857b6d1a075b9ba7e",
+        "file": "dac-44khz.gguf"
+      },
+      "tts_timeout_s": 900
     },
     {
       "name": "cosyvoice3-0.5b",
@@ -1327,7 +1366,16 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "CosyVoice3 needs five companion GGUFs beside the LLM (flow/hift/campplus/s3tok/voices); without them init fails with 'no flow GGUF found'.",
-      "voice_preset": "default"
+      "voice": {
+        "repo": "cstr/crispasr-regression-fixtures",
+        "revision": "98ba026354b6c4e6aed93550208e9c6f95e83df7",
+        "file": "pocket-tts/ref_voice_kokoro_af_heart.wav"
+      },
+      "voice_note": "Synthetic kokoro af_heart reference (not a real person), shared with pocket-tts-en; --i-have-rights satisfied synthetically.",
+      "tts_extra_args": [
+        "--i-have-rights"
+      ],
+      "tts_timeout_s": 900
     },
     {
       "name": "fastpitch-en",
@@ -1357,7 +1405,7 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "Initial placeholder — melotts roundtrip WER not yet measured.",
-      "voice_preset": "default"
+      "no_voice": true
     },
     {
       "name": "orpheus-3b-0.1-ft",
@@ -1372,7 +1420,13 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "Initial placeholder — orpheus roundtrip WER not yet measured.",
-      "voice_preset": "default"
+      "voice_preset": "tara",
+      "codec": {
+        "repo": "cstr/snac-24khz-GGUF",
+        "revision": "23441bacb71a70ad8962262e1ad7fae482d3c296",
+        "file": "snac-24khz.gguf"
+      },
+      "tts_timeout_s": 900
     },
     {
       "name": "outetts-0.3-1b",
@@ -1381,14 +1435,18 @@
         "repo": "cstr/outetts-0.3-1b-GGUF",
         "revision": "fdd6560ab48bb197ad4a2b92d2a1fd93ac115f05",
         "file": "outetts-0.3-1b-q4_k.gguf",
-        "approx_size_mb": 801,
-        "_companion_note": "Also needs wavtokenizer-decoder-f16.gguf"
+        "approx_size_mb": 801
       },
       "tts_phrase": "The quick brown fox jumps over the lazy dog",
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "Initial placeholder — outetts roundtrip WER not yet measured.",
-      "voice_preset": "default"
+      "voice_preset": "default",
+      "codec": {
+        "repo": "cstr/outetts-0.3-1b-GGUF",
+        "revision": "fdd6560ab48bb197ad4a2b92d2a1fd93ac115f05",
+        "file": "wavtokenizer-decoder-f16.gguf"
+      }
     },
     {
       "name": "tada-tts-3b-ml",
@@ -1403,7 +1461,13 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "Initial placeholder — tada-tts roundtrip WER not yet measured.",
-      "voice_preset": "default"
+      "voice_preset": "default",
+      "codec": {
+        "repo": "cstr/tada-tts-3b-ml-GGUF",
+        "revision": "b41c671e7fdcb69888b61273ea5ca840c88183b5",
+        "file": "tada-codec-f16.gguf"
+      },
+      "tts_timeout_s": 900
     },
     {
       "name": "tada-codec",
@@ -1435,7 +1499,13 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "Initial placeholder — zonos roundtrip WER not yet measured.",
-      "voice_preset": "default"
+      "voice_preset": "default",
+      "codec": {
+        "repo": "cstr/dac-44khz-GGUF",
+        "revision": "2a20efd49e6596e1885a248dae9e112af2dd8ba7",
+        "file": "dac-44khz-f16.gguf"
+      },
+      "tts_timeout_s": 900
     },
     {
       "name": "voxcpm2-tts-2b",
@@ -1468,7 +1538,16 @@
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "IndexTTS-1.5 GPT + BigVGAN. Needs reference WAV for voice cloning.",
-      "voice_preset": "default"
+      "voice": {
+        "repo": "cstr/crispasr-regression-fixtures",
+        "revision": "98ba026354b6c4e6aed93550208e9c6f95e83df7",
+        "file": "pocket-tts/ref_voice_kokoro_af_heart.wav"
+      },
+      "voice_note": "Synthetic kokoro af_heart reference (not a real person), shared with pocket-tts-en; --i-have-rights satisfied synthetically.",
+      "tts_extra_args": [
+        "--i-have-rights"
+      ],
+      "tts_timeout_s": 900
     },
     {
       "name": "chatterbox-turbo-s3gen",
@@ -1476,15 +1555,140 @@
       "gguf": {
         "repo": "cstr/chatterbox-turbo-GGUF",
         "revision": "1c7e7f8886aed773fb12970edf4d4f65a67d4b85",
-        "file": "chatterbox-turbo-s3gen-f16-regen.gguf",
-        "approx_size_mb": 627,
-        "_companion_note": "Also needs chatterbox-turbo-t3 model (auto-located)."
+        "file": "chatterbox-turbo-t3-q8_0.gguf",
+        "approx_size_mb": 980
       },
       "tts_phrase": "The quick brown fox jumps over the lazy dog",
       "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
       "wer_max": 0.3,
       "wer_max_note": "ChatterboxTurbo meanflow TTS. Uses built-in voice.",
-      "voice_preset": "default"
+      "codec": {
+        "repo": "cstr/chatterbox-turbo-GGUF",
+        "revision": "1c7e7f8886aed773fb12970edf4d4f65a67d4b85",
+        "file": "chatterbox-turbo-s3gen-f16-regen.gguf"
+      },
+      "no_voice": true,
+      "_model_note": "-m is the T3 model; the regenerated s3gen is passed via --codec-model (previously -m pointed at s3gen and T3 load failed)."
+    },
+    {
+      "name": "kugelaudio-0-open",
+      "backend_id": "kugelaudio",
+      "gguf": {
+        "repo": "cstr/kugelaudio-0-open-GGUF",
+        "revision": "f3796df6f2ab4c690f01da696a29aa7bd96a9739",
+        "file": "kugelaudio-0-open-q4_k.gguf",
+        "approx_size_mb": 5445
+      },
+      "tts_phrase": "The quick brown fox jumps over the lazy dog",
+      "roundtrip_asr_backend": "parakeet-tdt-0.6b-en",
+      "wer_max": 0.3,
+      "wer_max_note": "KugelAudio-0-open TTS roundtrip; was a stub ASR entry pinning a placeholder sentence.",
+      "no_voice": true,
+      "tts_timeout_s": 1800
+    }
+  ],
+  "align_backends_note": "Forced aligners run `crispasr --align-only` on the pinned GGUF and compare the JSON word alignment with expected_words: identical normalized words, every start/end within tolerance_s. expected_source names where the expected words came from; an upstream reference is preferred over a native capture. Qwen3 timestamps are 80 ms classes, so 0.081 s allows one class of cross-CPU drift.",
+  "align_backends": [
+    {
+      "name": "qwen3-forced-aligner-0.6b-f16",
+      "backend_id": "qwen3-forced-aligner",
+      "gguf": {"repo": "cstr/qwen3-forced-aligner-0.6b-GGUF", "revision": "1ec5110602ccab18c878ddebedab0891e290a95c", "file": "qwen3-forced-aligner-0.6b-f16.gguf", "approx_size_mb": 1757},
+      "sample": "samples/jfk.wav",
+      "ref_text": "And so my fellow Americans ask not what your country can do for you ask what you can do for your country.",
+      "extra_args": ["-l", "en"],
+      "expected_source": "upstream qwen-asr Qwen3ForcedAligner, Qwen/Qwen3-ForcedAligner-0.6B@c7cbfc2048c462b0d63a45797104fc9db3ad62b7, F32 CPU",
+      "tolerance_s": 0.081,
+      "expected_words": [
+        {"word": "And", "start": 0.32, "end": 0.56},
+        {"word": "so", "start": 0.64, "end": 0.96},
+        {"word": "my", "start": 0.96, "end": 1.28},
+        {"word": "fellow", "start": 1.36, "end": 1.68},
+        {"word": "Americans", "start": 1.68, "end": 2.16},
+        {"word": "ask", "start": 3.28, "end": 3.68},
+        {"word": "not", "start": 4.0, "end": 4.32},
+        {"word": "what", "start": 5.36, "end": 5.6},
+        {"word": "your", "start": 5.6, "end": 5.92},
+        {"word": "country", "start": 5.92, "end": 6.4},
+        {"word": "can", "start": 6.4, "end": 6.64},
+        {"word": "do", "start": 6.64, "end": 6.88},
+        {"word": "for", "start": 6.96, "end": 7.04},
+        {"word": "you", "start": 7.04, "end": 7.52},
+        {"word": "ask", "start": 8.16, "end": 8.48},
+        {"word": "what", "start": 8.64, "end": 8.8},
+        {"word": "you", "start": 8.8, "end": 9.2},
+        {"word": "can", "start": 9.2, "end": 9.44},
+        {"word": "do", "start": 9.44, "end": 9.6},
+        {"word": "for", "start": 9.68, "end": 9.76},
+        {"word": "your", "start": 9.76, "end": 10.0},
+        {"word": "country", "start": 10.0, "end": 10.48}
+      ]
+    },
+    {
+      "name": "qwen3-forced-aligner-ultra-f16",
+      "backend_id": "qwen3-forced-aligner",
+      "gguf": {"repo": "cstr/qwen3-forced-aligner-ultra-GGUF", "revision": "992f8360e1e99cc5dae6bb162c530cd927e14a30", "file": "qwen3-forced-aligner-ultra-f16.gguf", "approx_size_mb": 1757},
+      "sample": "samples/jfk.wav",
+      "ref_text": "And so my fellow Americans ask not what your country can do for you ask what you can do for your country.",
+      "extra_args": ["-l", "en"],
+      "expected_source": "upstream qwen-asr Qwen3ForcedAligner, 17slever17/Qwen3-ForcedAligner-Ultra@765dc1d714e4c80196782a5df5bfbcb3e1416736 base, F32 CPU (audit run 42311362995)",
+      "tolerance_s": 0.081,
+      "expected_words": [
+        {"word": "And", "start": 0.32, "end": 0.56},
+        {"word": "so", "start": 0.56, "end": 0.96},
+        {"word": "my", "start": 0.96, "end": 1.28},
+        {"word": "fellow", "start": 1.36, "end": 1.68},
+        {"word": "Americans", "start": 1.68, "end": 2.16},
+        {"word": "ask", "start": 3.28, "end": 3.68},
+        {"word": "not", "start": 4.0, "end": 4.32},
+        {"word": "what", "start": 5.36, "end": 5.6},
+        {"word": "your", "start": 5.6, "end": 5.84},
+        {"word": "country", "start": 5.84, "end": 6.4},
+        {"word": "can", "start": 6.4, "end": 6.64},
+        {"word": "do", "start": 6.64, "end": 6.96},
+        {"word": "for", "start": 6.96, "end": 7.04},
+        {"word": "you", "start": 7.04, "end": 7.52},
+        {"word": "ask", "start": 8.16, "end": 8.64},
+        {"word": "what", "start": 8.64, "end": 8.8},
+        {"word": "you", "start": 8.8, "end": 9.2},
+        {"word": "can", "start": 9.2, "end": 9.36},
+        {"word": "do", "start": 9.36, "end": 9.68},
+        {"word": "for", "start": 9.68, "end": 9.76},
+        {"word": "your", "start": 9.76, "end": 10.0},
+        {"word": "country", "start": 10.0, "end": 10.48}
+      ]
+    },
+    {
+      "name": "canary-ctc-aligner-q4_k",
+      "backend_id": "canary-ctc-aligner",
+      "gguf": {"repo": "cstr/canary-ctc-aligner-GGUF", "revision": "2b22dc9aff585bc8368a5228173c8afe22c155b7", "file": "canary-ctc-aligner-q4_k.gguf", "approx_size_mb": 374},
+      "sample": "samples/jfk.wav",
+      "ref_text": "And so my fellow Americans ask not what your country can do for you ask what you can do for your country.",
+      "expected_source": "native CrispASR capture 2026-11-07 (main 0c3910375 tree, x86-64 AVX2, identical at 2 and 4 threads); no independent NeMo reference yet",
+      "tolerance_s": 0.081,
+      "expected_words": [
+        {"word": "And", "start": 0.4, "end": 0.48},
+        {"word": "so", "start": 0.64, "end": 0.72},
+        {"word": "my", "start": 1.12, "end": 1.2},
+        {"word": "fellow", "start": 1.36, "end": 1.6},
+        {"word": "Americans", "start": 1.84, "end": 2.16},
+        {"word": "ask", "start": 3.52, "end": 3.76},
+        {"word": "not", "start": 4.08, "end": 4.16},
+        {"word": "what", "start": 5.44, "end": 5.52},
+        {"word": "your", "start": 5.76, "end": 5.84},
+        {"word": "country", "start": 6.0, "end": 6.08},
+        {"word": "can", "start": 6.56, "end": 6.64},
+        {"word": "do", "start": 6.8, "end": 6.88},
+        {"word": "for", "start": 7.04, "end": 7.12},
+        {"word": "you", "start": 7.2, "end": 7.28},
+        {"word": "ask", "start": 8.32, "end": 8.56},
+        {"word": "what", "start": 8.72, "end": 8.8},
+        {"word": "you", "start": 9.04, "end": 9.12},
+        {"word": "can", "start": 9.28, "end": 9.36},
+        {"word": "do", "start": 9.52, "end": 9.6},
+        {"word": "for", "start": 9.68, "end": 9.76},
+        {"word": "your", "start": 9.92, "end": 10.0},
+        {"word": "country.", "start": 10.08, "end": 10.16}
+      ]
     }
   ]
 }

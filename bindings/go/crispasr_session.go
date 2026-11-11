@@ -365,6 +365,32 @@ func (s *CrispasrSession) SetMaxNewTokens(maxNewTokens int) error {
 	return nil
 }
 
+// SetAutochunk controls session-level auto-chunking for long audio.
+func (s *CrispasrSession) SetAutochunk(enabled bool, chunkSeconds int) error {
+	s.nativeHandle()
+	s.nativeHandle()
+	cEnabled := C.int(0)
+	if enabled {
+		cEnabled = 1
+	}
+	rc := C.crispasr_session_set_autochunk(s.nativeHandle(), cEnabled, C.int(chunkSeconds))
+	if rc != 0 {
+		return errors.New("crispasr_session_set_autochunk failed")
+	}
+	return nil
+}
+
+// SetMaxNewTokensPerSecond sets a dynamic token budget proportional to piece audio length.
+func (s *CrispasrSession) SetMaxNewTokensPerSecond(rate float32, minimum int) error {
+	s.nativeHandle()
+	s.nativeHandle()
+	rc := C.crispasr_session_set_max_new_tokens_per_second(s.nativeHandle(), C.float(rate), C.int(minimum))
+	if rc != 0 {
+		return errors.New("crispasr_session_set_max_new_tokens_per_second failed")
+	}
+	return nil
+}
+
 // SetFrequencyPenalty sets an opt-in repeated generated-token penalty for
 // autoregressive session backends. Pass <= 0 to disable it.
 func (s *CrispasrSession) SetFrequencyPenalty(penalty float32) error {
@@ -943,7 +969,7 @@ func goProgressCallback(processed C.int, total C.int, user C.uintptr_t) {
 }
 
 //export goSegmentCallback
-func goSegmentCallback(text *C.char, t0 C.long, t1 C.long, index C.int, user C.uintptr_t) {
+func goSegmentCallback(text *C.char, t0 C.int64_t, t1 C.int64_t, index C.int, user C.uintptr_t) {
 	if user == 0 {
 		return
 	}
@@ -1327,7 +1353,7 @@ type Stem struct {
 
 // Separate splits stereo audio into its stems (#359).
 //
-// This is the verb for htdemucs and mel-band-roformer. They are not
+// This is the verb for htdemucs, mel-band-roformer, mini-bs-roformer and scnet. They are not
 // speech-to-speech models, so SpeechToSpeech returns no audio for them — the C
 // ABI has always had a separate five-function surface, and it was not bound
 // here.

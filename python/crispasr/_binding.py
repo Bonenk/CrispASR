@@ -1261,6 +1261,63 @@ def align_words(
 # Microphone capture (PLAN #62d) — cross-platform live PCM via miniaudio.
 # ===========================================================================
 
+def align_words_ultra(
+    aligner_model: str,
+    head_model: str,
+    transcript: str,
+    pcm: np.ndarray,
+    *,
+    n_threads: int = 4,
+    lib_path: Optional[str] = None,
+) -> List[AlignedWord]:
+    """Experimental Qwen Ultra local-head alignment, with times in seconds.
+
+    Audio must be mono 16 kHz and at most 120 seconds. Both the converted
+    base model and its separately converted local-head GGUF are required.
+    Returns an empty list on invalid input or native alignment failure.
+    """
+    if not aligner_model or not head_model or not transcript or pcm is None or len(pcm) == 0:
+        return []
+    pcm_np = _mono_pcm(pcm)
+    if len(pcm_np) > 120 * 16000:
+        return []
+    lib = ctypes.CDLL(lib_path or _find_lib())
+    if not hasattr(lib, "crispasr_align_words_ultra_abi"):
+        raise RuntimeError("loaded CrispASR library does not provide Ultra local-head alignment")
+    lib.crispasr_align_words_ultra_abi.argtypes = [
+        ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_float), ctypes.c_int32, ctypes.c_int32,
+    ]
+    lib.crispasr_align_words_ultra_abi.restype = ctypes.c_void_p
+    for name, result, args in [
+        ("n_words", ctypes.c_int, [ctypes.c_void_p]),
+        ("word_text", ctypes.c_char_p, [ctypes.c_void_p, ctypes.c_int]),
+        ("word_start_ms", ctypes.c_double, [ctypes.c_void_p, ctypes.c_int]),
+        ("word_end_ms", ctypes.c_double, [ctypes.c_void_p, ctypes.c_int]),
+        ("free", None, [ctypes.c_void_p]),
+    ]:
+        fn = getattr(lib, "crispasr_ultra_align_result_" + name)
+        fn.restype, fn.argtypes = result, args
+    handle = lib.crispasr_align_words_ultra_abi(
+        aligner_model.encode("utf-8"), head_model.encode("utf-8"), transcript.encode("utf-8"),
+        pcm_np.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), int(len(pcm_np)), int(n_threads),
+    )
+    if not handle:
+        return []
+    try:
+        words = []
+        for i in range(lib.crispasr_ultra_align_result_n_words(handle)):
+            raw = lib.crispasr_ultra_align_result_word_text(handle, i)
+            words.append(AlignedWord(
+                text=raw.decode("utf-8") if raw else "",
+                start=lib.crispasr_ultra_align_result_word_start_ms(handle, i) / 1000.0,
+                end=lib.crispasr_ultra_align_result_word_end_ms(handle, i) / 1000.0,
+            ))
+        return words
+    finally:
+        lib.crispasr_ultra_align_result_free(handle)
+
+
 class Mic:
     """Library-level microphone capture handle.
 
@@ -2215,14 +2272,15 @@ class Session(SessionExtras):
         return vocab
 
     # ---------------------------------------------------------------------
-    # TTS synthesis (vibevoice, qwen3-tts, miotts, moss-tts, moss-tts-local, confucius4-tts, omnivoice, kokoro, orpheus, chatterbox, outetts, indextts, voxcpm2, csm, dia, zonos-tts, bark, speecht5, parler-tts, pocket-tts, kugelaudio, tada, lfm2-audio, dots-tts, fireredtts3)
+    # TTS synthesis (vibevoice, qwen3-tts, miotts, arktts, moss-tts, moss-tts-local, confucius4-tts, omnivoice, kokoro, orpheus, chatterbox, outetts, indextts, voxcpm2, csm, dia, zonos-tts, bark, speecht5, parler-tts, pocket-tts, kugelaudio, tada, lfm2-audio, dots-tts, fireredtts3)
     # ---------------------------------------------------------------------
 
     def set_codec_path(self, path: str) -> None:
         """Load a separate codec GGUF.
 
         Required for qwen3-tts (12 Hz tokenizer), moss-tts (1.6B transformer
-        RVQ codec) and orpheus (SNAC codec); no-op for other backends.
+        RVQ codec) and orpheus (SNAC codec). For MeloTTS, load the OpenVoice2
+        tone-color converter here before setting a reference voice.
         """
         if not hasattr(self._lib, "crispasr_session_set_codec_path"):
             raise RuntimeError("TTS API not present in this libcrispasr build")
@@ -2259,6 +2317,26 @@ class Session(SessionExtras):
         rc = self._lib.crispasr_session_set_parakeet_att_context(self._handle, int(left), int(right))
         if rc != 0:
             raise RuntimeError(f"set_parakeet_att_context failed (rc={rc}) for backend {self.backend!r}")
+
+    def set_audio_ctx(self, audio_ctx: int) -> None:
+        """Set Whisper encoder evaluation audio context size (in 20ms frames, e.g. 1024; 0 = all/1500)."""
+        if not hasattr(self._lib, "crispasr_session_set_audio_ctx"):
+            raise RuntimeError("crispasr_session_set_audio_ctx not present in this libcrispasr build")
+        self._lib.crispasr_session_set_audio_ctx.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.crispasr_session_set_audio_ctx.restype = ctypes.c_int
+        rc = self._lib.crispasr_session_set_audio_ctx(self._handle, int(audio_ctx))
+        if rc != 0:
+            raise RuntimeError(f"set_audio_ctx failed (rc={rc}) for backend {self.backend!r}")
+
+    def set_hikari_refresh_stride(self, stride: int) -> None:
+        """Set Hikari streaming strided window refresh interval (0 = exact sliding, K > 0 = strided)."""
+        if not hasattr(self._lib, "crispasr_session_set_hikari_refresh_stride"):
+            raise RuntimeError("crispasr_session_set_hikari_refresh_stride not present in this libcrispasr build")
+        self._lib.crispasr_session_set_hikari_refresh_stride.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        self._lib.crispasr_session_set_hikari_refresh_stride.restype = ctypes.c_int
+        rc = self._lib.crispasr_session_set_hikari_refresh_stride(self._handle, int(stride))
+        if rc != 0:
+            raise RuntimeError(f"set_hikari_refresh_stride failed (rc={rc}) for backend {self.backend!r}")
 
     def set_voice(self, path: str, ref_text: Optional[str] = None) -> None:
         """Load a voice prompt: a baked GGUF voice pack OR a *.wav reference.
@@ -2543,7 +2621,8 @@ class Session(SessionExtras):
 
     def set_temperature(self, temperature: float, seed: int = 0) -> None:
         """Set decoder temperature on backends that support runtime control
-        (canary, cohere, parakeet, nemotron, moonshine). Other backends silently no-op.
+        (canary, cohere, parakeet, nemotron, moonshine, moss-diarize). Other backends
+        silently no-op. For moss-diarize, temperature > 0 enables sampling (#564).
 
         ``seed`` is the RNG seed for sampling; pass 0 for time-based.
         Breeze (bt2-tts) forwards temperature and seed to its native sampler.
@@ -2584,6 +2663,44 @@ class Session(SessionExtras):
         rc = self._lib.crispasr_session_set_max_new_tokens(self._handle, int(max_new_tokens))
         if rc != 0:
             raise RuntimeError(f"set_max_new_tokens failed (rc={rc})")
+
+    def set_autochunk(self, enabled: bool = True, chunk_seconds: int = 0) -> None:
+        """Control session-level auto-chunking for long audio (> 30 s).
+
+        When enabled (the default), long audio is sliced at quiet points into chunks
+        of up to `chunk_seconds` (default 30 s) before transcribing.
+        Pass ``enabled=False`` to disable auto-chunking and pass audio to the model whole.
+        Pass ``chunk_seconds > 0`` to customize the chunk window.
+        """
+        if not hasattr(self._lib, "crispasr_session_set_autochunk"):
+            raise RuntimeError("crispasr_session_set_autochunk not present in this libcrispasr build")
+        self._lib.crispasr_session_set_autochunk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+        self._lib.crispasr_session_set_autochunk.restype = ctypes.c_int
+        rc = self._lib.crispasr_session_set_autochunk(self._handle, 1 if enabled else 0, int(chunk_seconds))
+        if rc != 0:
+            raise RuntimeError(f"set_autochunk failed (rc={rc})")
+
+    def set_max_new_tokens_per_second(self, rate: float, minimum: int = 16) -> None:
+        """Set a dynamic token budget proportional to piece audio length.
+
+        When active (rate > 0.0), each audio piece gets a token limit of
+        ``max(minimum, round(rate * piece_duration_seconds))``. If a flat
+        ``set_max_new_tokens`` cap is also set, the piece budget is capped at that value.
+        Pass ``rate <= 0.0`` to disable dynamic per-piece token limits.
+        """
+        if not hasattr(self._lib, "crispasr_session_set_max_new_tokens_per_second"):
+            raise RuntimeError("crispasr_session_set_max_new_tokens_per_second not present in this libcrispasr build")
+        self._lib.crispasr_session_set_max_new_tokens_per_second.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_float,
+            ctypes.c_int,
+        ]
+        self._lib.crispasr_session_set_max_new_tokens_per_second.restype = ctypes.c_int
+        rc = self._lib.crispasr_session_set_max_new_tokens_per_second(
+            self._handle, float(rate), int(minimum)
+        )
+        if rc != 0:
+            raise RuntimeError(f"set_max_new_tokens_per_second failed (rc={rc})")
 
     def set_frequency_penalty(self, penalty: float) -> None:
         """Set an opt-in repeated generated-token penalty for AR backends.
@@ -2628,7 +2745,7 @@ class Session(SessionExtras):
             raise RuntimeError(f"set_tts_num_candidates failed (rc={rc})")
 
     def set_top_p(self, top_p: float) -> None:
-        """Set the top-p nucleus threshold. Honoured by chatterbox, TADA and Dia."""
+        """Set the top-p nucleus threshold. Honoured by chatterbox, TADA, Dia and moss-diarize."""
         if not hasattr(self._lib, "crispasr_session_set_top_p"):
             return
         self._lib.crispasr_session_set_top_p.argtypes = [ctypes.c_void_p, ctypes.c_float]
@@ -2638,7 +2755,7 @@ class Session(SessionExtras):
             raise RuntimeError(f"set_top_p failed (rc={rc})")
 
     def set_top_k(self, top_k: int) -> None:
-        """Set the top-k sampling cutoff (0 = disabled). Honoured by TADA and Dia."""
+        """Set the top-k sampling cutoff (0 = disabled). Honoured by TADA, Dia and moss-diarize."""
         if not hasattr(self._lib, "crispasr_session_set_top_k"):
             return
         self._lib.crispasr_session_set_top_k.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -2648,7 +2765,8 @@ class Session(SessionExtras):
             raise RuntimeError(f"set_top_k failed (rc={rc})")
 
     def set_do_sample(self, enable: bool) -> None:
-        """Enable/disable sampling (False = greedy). Honoured by TADA."""
+        """Enable/disable sampling (False = greedy). Honoured by TADA and moss-diarize
+        (True with no temperature set samples at temperature 1.0)."""
         if not hasattr(self._lib, "crispasr_session_set_do_sample"):
             return
         self._lib.crispasr_session_set_do_sample.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -3212,7 +3330,7 @@ class Session(SessionExtras):
         ``csm``, ``dia``, ``fastpitch``, ``bananamind-tts``, ``speecht5``,
         ``melotts``, ``piper``, ``parler-tts``, ``outetts``, ``cosyvoice3-tts``,
         ``pocket-tts``, ``f5-tts``, ``irodori-tts``, ``supertonic``, ``bark``, ``kugelaudio``, ``tada``,
-        ``lfm2-audio``, ``voxtral-tts``, ``dots-tts``, ``fireredtts3``, ``omnivoice``, ``miotts``.
+        ``lfm2-audio``, ``voxtral-tts``, ``dots-tts``, ``fireredtts3``, ``omnivoice``, ``miotts``, ``arktts``.
         For MioTTS, call :meth:`set_voice` with a preset embedding GGUF and
         use :meth:`output_sample_rate` (44.1 kHz for MioCodec-v2).
         For qwen3-tts call :meth:`set_codec_path` and one of:
@@ -3317,11 +3435,13 @@ class Session(SessionExtras):
         """Source separation: split audio into named stems.
 
         Input is stereo interleaved float32 PCM at the model's native
-        sample rate (44100 Hz for ``htdemucs``).  Returns a dict mapping
+        sample rate (44100 Hz for the supported separation models). Returns a dict mapping
         stem names (``"drums"``, ``"bass"``, ``"other"``, ``"vocals"``)
         to stereo interleaved float32 numpy arrays.
 
-        Works with separation-capable backends — ``htdemucs``.
+        Works with ``htdemucs``, ``mel-band-roformer``, ``mini-bs-roformer`` and ``scnet``.
+        Mini BS RoFormer returns ``bass``, ``drums``, ``other``, ``vocals`` in
+        that order. Arrays own their storage and survive subsequent calls.
         """
         lib = self._lib
         lib.crispasr_session_separate.argtypes = [

@@ -250,11 +250,12 @@ struct whisper_params {
     // negative = full attention. Set via --att-context "L,R".
     int att_context_left = INT_MIN;
     int att_context_right = INT_MIN;
+    // Hikari streaming strided encoder refresh interval (0 = exact, K > 0 = strided, -1 = default).
+    int hikari_refresh_stride = -1;
     std::string hotwords;        // comma-separated hotword list (PLAN #98)
     float hotwords_boost = 2.0f; // per-token log-prob boost for hotword prefix matches
-    // Free-form hotword/context text injected into the vibevoice-asr prompt
-    // (only backend that reads this so far). Matches the `context_info` param
-    // in microsoft/VibeVoice's vibevoice_asr_processor.py.
+    // Free-form context injected verbatim into Qwen3-ASR's system turn or
+    // VibeVoice-ASR's instruction prompt.
     std::string context;
     // #205: granite-speech incremental decoding — seed the assistant turn with a
     // previously-decoded transcript so the model continues from it instead of
@@ -262,6 +263,7 @@ struct whisper_params {
     std::string prefix_text;
     std::string lid_backend;
     std::string lid_model;
+    bool lid_full_recording = false; // score successive 15 s LID windows across the recording
     // Post-ASR text LID: when set, after transcription completes, run
     // a fastText-supervised classifier (GlotLID / LID-176) on the
     // assembled transcript and emit `lang=<code>\tconf=<score>` to
@@ -491,7 +493,8 @@ struct whisper_params {
     // Runs the CTC aligner (canary-ctc / wav2vec2 / qwen3-fa) without
     // requiring an ASR model or transcription step.
     bool align_only = false;
-    std::string text_file; // path to .txt or .srt (text extracted, timestamps stripped)
+    std::string ultra_head; // optional separately converted Ultra local-head GGUF
+    std::string text_file;  // path to .txt or .srt (text extracted, timestamps stripped)
     // Output granularity: "word" = one entry per aligned word; "segment" =
     // one entry per input SRT cue (or per non-empty .txt line), re-timed
     // from the word alignment; "auto" = segment for .srt input, word otherwise.
@@ -610,6 +613,12 @@ struct whisper_params {
     // WAV/PCM/f32 dispatch. Default 1.0 = no resample. The CLI ignores
     // this; only the server route reads it.
     float tts_speed = 1.0f;
+
+    // Opt-in Qwen3-TTS capture correlation and source-text pairing. These
+    // fields are populated only when CRISPASR_QWEN3_TTS_CAPTURE_DIR is enabled.
+    std::string tts_capture_request_id;
+    std::string tts_capture_source_text;
+    bool tts_capture_suppress = false;
 
     // Exact target duration in seconds for backends with native length control
     // (omnivoice; upstream OmniVoice `duration` parity). 0 = use the backend's

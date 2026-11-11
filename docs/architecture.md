@@ -271,7 +271,7 @@ constructed, and its own capability bit (used for detection and help text,
 never for routing). `docs/source-separation-surface.md` settled this design;
 everything below follows it.
 
-- **Source separation** (`htdemucs`, `mel-band-roformer`) — one mixed input
+- **Source separation** (`htdemucs`, `mel-band-roformer`, `mini-bs-roformer`) — one mixed input
   → N named stems of the *user's own* audio. `CAP_SEPARATE` (bit 22),
   `--separate`, `src/core/separation_io.h`, `crispasr_separate_cli.{h,cpp}`.
   Output is one WAV per stem at the model's native rate, with **no
@@ -418,7 +418,7 @@ all 32 encoder and 32 decoder layers, 48 cached greedy predictions and complete
 direct decoded cues. All five complete F32-source file cases match at the
 existing 5.1 ms timestamp bound, including target selection and previous-window
 context; three real Piper roundtrips produce WER 0 with CLI/C ABI agreement.
-The [9B receipt](index-echo-9b-acceptance-2026-10-02.json) preserves each stage
+The [9B receipt](historical/index-echo-9b-acceptance-2026-10-02.json) preserves each stage
 cosine/magnitude metric and the original failed BF16 timing diagnostics.
 No mixed-source cue alternatives or wider timestamp bound are used. The released
 source itself fails a separately retained repeated-English context stress;
@@ -1077,6 +1077,26 @@ Qwen3 talker LM + 12 Hz RVQ speech tokenizer. Three variants:
 - `qwen3-tts-0.6b-base` — 0.6B talker, baked voice pack or WAV + `--ref-text`
 - `qwen3-tts-1.7b-base` — 1.7B talker, higher quality
 - `qwen3-tts-1.7b-voicedesign` — natural-language voice description via `--instruct`
+
+### mini-bs-roformer
+
+`HiDolen/Mini-BS-RoFormer-V2.5-46.2M` (MIT) separates 44.1-kHz stereo into
+`bass`, `drums`, `other`, and `vocals`. The GGUF architecture and backend name
+are both `mini-bs-roformer`.
+
+The graph projects 80 spectral bands, groups four time frames, and applies
+six axial transformer layers with grouped-query attention, split-half RoPE,
+DeltaRMSNorm and register tokens. Learned frequency and time attention pools
+produce the stem conditioning for one shared complex-mask decoder. The
+native runtime reuses the encoder and single-stem decoder graphs; neural
+operations use ggml, while F32 FFT and weighted overlap/add preserve the
+original eight-second chunk and four-second stride behavior.
+
+The CLI `--separate` route, HTTP separation endpoint and Session C ABI use
+the same runtime. F16 conversion, Q8_0/Q4_K precision policy, exact blueprint
+layouts and numerical/performance qualification are documented in
+[the model guide](mini-bs-roformer.md) and
+[the qualification guide](mini-bs-roformer-validation.md).
 
 ### piano-transcription
 
@@ -1839,11 +1859,21 @@ vocoder (5 upsample stages) @ 44.1 kHz. Built-in English G2P via embedded
 CMU dictionary (129k entries) + rule-based LTS fallback for OOV words.
 4 English speakers (US, BR, India, AU).
 
-Optional BERT conditioning: loads a companion bert-base-uncased GGUF (238 MB)
-via `melotts_load_bert()`. Runs 10-layer BERT forward pass → hidden_states[-3]
-→ word2ph expansion → `ja_bert_proj` (768→192) → added to text encoder
-embeddings. Improves contextual phoneme disambiguation (4/6 → 4/6 ASR
-roundtrip but fixes previously-broken sentences like "I enjoy reading").
+BERT conditioning loads a companion bert-base-uncased GGUF via
+`melotts_load_bert()`. It runs the first 10 layers, matching the original full
+BERT's `hidden_states[-3]`, then expands features using the original word/phone
+alignment and projects 768→192 features into the text encoder. Managed Melo V2
+downloads select the qualified F16 companion (238 MB) under the canonical
+`bert-base-uncased.gguf` filename, pinned to the same immutable revision as the
+Melo checkpoint. BERT is Apache-2.0 independently of Melo's MIT license; see
+THIRD_PARTY_NOTICES.txt. Explicit companion paths remain supported.
+
+The full current application passes the unchanged four-case speech/speaker
+matrix on CPU and T4 CUDA with actual Session/C ABI and CLI companion discovery.
+[CPU evidence](historical/openvoice-full-f16-cpu-accepted-2026-10-29.json) and
+[CUDA evidence](historical/openvoice-full-f16-cuda-accepted-2026-10-29.json) retain exact model
+hashes and scope. The older Q4 BERT profile fails the fixed content controls and
+is not the managed default. This qualification does not cover Melo V3.
 
 ### piper
 

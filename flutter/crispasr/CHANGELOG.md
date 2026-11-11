@@ -2,6 +2,74 @@
 
 ## Unreleased
 
+## 0.8.53
+
+* **Packaging:** new `crispasr-linux-x86_64-hip7.tar.gz` for AMD GPUs on ROCm 7.x (hipBLAS `libhipblas.so.3`); the ROCm 6 HIP tarball cannot load its GPU module there (#586).
+
+## 0.8.52
+
+* **Alignment:** Qwen3-ForcedAligner-Ultra F16 GGUF in the model registry; experimental Ultra local-head alignment (#579).
+* **Speech synthesis:** Qwen3-TTS can keep only the codec on Vulkan with the talker on CPU (#585); `--voice-dir` bare names resolve into clone references (#584).
+* **Packaging:** the Linux HIP tarball falls back to CPU when ROCm/hipBLAS is missing (#586).
+
+## 0.8.51
+
+* **Bindings:** session auto-chunking and duration-proportional token budgets (#574).
+* **Speech synthesis:** optional Qwen3-TTS codec capture and VoxCPM2 long-sentence VAE improvements (#576, #164).
+* **Fixes:** environment flags now recognize false, off, and no as disabled (#572).
+
+## 0.8.50
+* **Separation:** native Mini-BS-RoFormer V2.5 (#562) and SCNet / SCNet-large
+  (#566) source separation through CLI, server and Session.
+* **Recognition:** MOSS-Transcribe-Diarize beam size and seeded sampling (#564);
+  moss-audio encodes only real audio (#569); Haas-ja-v1.0 (#561).
+* **LID:** no silent LID model downloads without consent (#570).
+* **Voice conversion:** MeanVC2 streaming zero-shot conversion.
+
+## 0.8.49
+
+* **Native speech:** integrate Audio8-TTS (ArkTTS 0.6B) dual-autoregressive TTS
+  and causal neural vocoder; chunked causal decoding bounds memory (<2.5 GB) for
+  arbitrary audio lengths, with FASTCONV k=1 bypass and dual-transformer KV caching.
+* **Recognition:** support free-form transcription context in Qwen3-ASR (#559);
+  standalone LID mode exits before model load, and dominant language detection
+  spans full recordings (#560).
+* **Streaming & Context:** adaptive strided audio context gating for Hikari and
+  Parakeet; Moonshine attention mask caching.
+* **Bindings:** synchronize audio context and strided refresh parameters across
+  Dart, Go, Rust, Python, JavaScript, and C ABI.
+
+## 0.8.48
+
+* **Native speech:** restore original Melo/OpenVoice conditioning, duration and
+  decoder behavior; preserve output rates and reject invalid speaker choices.
+* **Models:** managed Melo V2 downloads select the qualified F16 BERT companion
+  with immutable source pins and separate Apache-2.0 attribution.
+* **Recognition and CLI:** preserve standalone Parakeet word boundaries and
+  make standalone language detection exit before loading an ASR model.
+* Public Dart interfaces are unchanged. CPU/T4 speech acceptance is bounded to
+  the documented English profile; additional GPU families remain unverified.
+
+## 0.8.47
+
+* **Packaging:** Linux GPU Python wheels and native bundles (#557). Dart
+  interfaces and native inference are unchanged.
+
+## 0.8.46
+
+* **Models:** the managed Nemotron download now selects the original-qualified
+  F16 model with its OpenMDW-1.1 notices; the former plain Q4 default failed
+  fixed original-model controls. Public Dart interfaces are unchanged.
+
+## 0.8.45
+
+* **Native speech:** restore original CSM rotary scaling for both transformer
+  stacks and shared CLI/C ABI initialization.
+* **Models:** add the qualified Granite Speech5 F16/Q4_K profiles and model-matched
+  Qwen3-TTS designed voice packs with retained source/license provenance.
+* **Bindings:** decode incomplete UTF-8 safely in Dart results and preserve
+  native synthesis errors in the Rust wrapper. Public Dart interfaces are unchanged.
+
 ## 0.8.44
 
 * **Native results and alignment:** preserve owned Session token metadata and

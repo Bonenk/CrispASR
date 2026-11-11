@@ -4384,6 +4384,33 @@ class CrispasrSession {
     if (rc != 0) throw Exception('setMaxNewTokens failed (rc=$rc)');
   }
 
+  /// Control session-level auto-chunking for long audio (> 30 s).
+  void setAutochunk(bool enabled, [int chunkSeconds = 0]) {
+    if (_closed) throw StateError('CrispasrSession is closed');
+    if (!_lib.providesSymbol('crispasr_session_set_autochunk')) return;
+    final fn = _lib.lookupFunction<
+        Int32 Function(Pointer<Void>, Int32, Int32),
+        int Function(
+            Pointer<Void>, int, int)>('crispasr_session_set_autochunk');
+    final rc = fn(_handle, enabled ? 1 : 0, chunkSeconds);
+    if (rc != 0) throw Exception('setAutochunk failed (rc=$rc)');
+  }
+
+  /// Set a dynamic token budget proportional to piece audio length.
+  void setMaxNewTokensPerSecond(double rate, [int minimum = 16]) {
+    if (_closed) throw StateError('CrispasrSession is closed');
+    if (!_lib
+        .providesSymbol('crispasr_session_set_max_new_tokens_per_second')) {
+      return;
+    }
+    final fn = _lib.lookupFunction<
+        Int32 Function(Pointer<Void>, Float, Int32),
+        int Function(Pointer<Void>, double,
+            int)>('crispasr_session_set_max_new_tokens_per_second');
+    final rc = fn(_handle, rate, minimum);
+    if (rc != 0) throw Exception('setMaxNewTokensPerSecond failed (rc=$rc)');
+  }
+
   /// Opt-in repeated-token penalty for autoregressive session backends.
   /// Pass <= 0 to disable.
   void setFrequencyPenalty(double penalty) {
@@ -5179,7 +5206,7 @@ class CrispasrSession {
 
   /// Split audio into source stems (e.g. drums / bass / other / vocals).
   ///
-  /// Requires a separation-capable backend (`htdemucs`).
+  /// Requires `htdemucs`, `mel-band-roformer`, `mini-bs-roformer` or `scnet`.
   ///
   /// [pcmStereo] is **interleaved stereo** float32 — `L,R,L,R,…` — at the
   /// model's native rate (44100 Hz for htdemucs; query
@@ -5249,8 +5276,8 @@ class CrispasrSession {
       inPtr.asTypedList(pcmStereo.length).setAll(0, pcmStereo);
       final nStems = sepFn(_handle, inPtr, framesPerChannel);
       if (nStems <= 0) {
-        throw Exception('separate failed for backend $_backend — the model '
-            'is probably not separation-capable (expected `htdemucs`)');
+        throw Exception(
+            'separate failed for backend $_backend: no stems produced');
       }
       final out = <Stem>[];
       for (var i = 0; i < nStems; i++) {
@@ -5654,6 +5681,32 @@ class CrispasrSession {
             int)>('crispasr_session_set_parakeet_att_context');
     final rc = fn(_handle, left, right);
     if (rc != 0) throw Exception('setParakeetAttContext failed (rc=$rc)');
+  }
+
+  /// Whisper encoder audio context size (0 = all/1500, >0 = explicit frames).
+  void setAudioCtx(int audioCtx) {
+    if (_closed) throw StateError('CrispasrSession is closed');
+    if (!_lib.providesSymbol('crispasr_session_set_audio_ctx')) {
+      return;
+    }
+    final fn = _lib.lookupFunction<Int32 Function(Pointer<Void>, Int32),
+        int Function(Pointer<Void>, int)>('crispasr_session_set_audio_ctx');
+    final rc = fn(_handle, audioCtx);
+    if (rc != 0) throw Exception('setAudioCtx failed (rc=$rc)');
+  }
+
+  /// Hikari streaming strided window refresh interval (0 = exact, K > 0 = strided).
+  void setHikariRefreshStride(int stride) {
+    if (_closed) throw StateError('CrispasrSession is closed');
+    if (!_lib.providesSymbol('crispasr_session_set_hikari_refresh_stride')) {
+      return;
+    }
+    final fn = _lib.lookupFunction<
+        Int32 Function(Pointer<Void>, Int32),
+        int Function(
+            Pointer<Void>, int)>('crispasr_session_set_hikari_refresh_stride');
+    final rc = fn(_handle, stride);
+    if (rc != 0) throw Exception('setHikariRefreshStride failed (rc=$rc)');
   }
 
   /// Pad N ms of silence at the beginning of TTS output.

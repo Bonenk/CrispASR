@@ -36,6 +36,7 @@ typedef struct whisper_full_params whisper_full_params;
 
 struct crispasr_align_result;
 typedef struct crispasr_align_result crispasr_align_result;
+typedef struct crispasr_ultra_align_result crispasr_ultra_align_result;
 struct crispasr_diarize_opts_abi;
 typedef struct crispasr_diarize_opts_abi crispasr_diarize_opts_abi;
 struct crispasr_diarize_seg_abi;
@@ -351,6 +352,19 @@ CRISPASR_SESSION_API const char* crispasr_align_result_character_text(crispasr_a
 CRISPASR_SESSION_API int64_t crispasr_align_result_character_t0(crispasr_align_result* r, int word, int i);
 CRISPASR_SESSION_API int64_t crispasr_align_result_character_t1(crispasr_align_result* r, int word, int i);
 CRISPASR_SESSION_API void crispasr_align_result_free(crispasr_align_result* r);
+// Experimental Ultra alignment with a separately converted local-head GGUF.
+// Audio is mono 16 kHz, limited to 120 seconds; times are milliseconds.
+// A null result means invalid input, load failure or alignment failure.
+CRISPASR_SESSION_API crispasr_ultra_align_result* crispasr_align_words_ultra_abi(const char* aligner_model,
+                                                                                 const char* head_model,
+                                                                                 const char* transcript,
+                                                                                 const float* samples,
+                                                                                 int32_t n_samples, int32_t n_threads);
+CRISPASR_SESSION_API int crispasr_ultra_align_result_n_words(const crispasr_ultra_align_result* r);
+CRISPASR_SESSION_API const char* crispasr_ultra_align_result_word_text(const crispasr_ultra_align_result* r, int i);
+CRISPASR_SESSION_API double crispasr_ultra_align_result_word_start_ms(const crispasr_ultra_align_result* r, int i);
+CRISPASR_SESSION_API double crispasr_ultra_align_result_word_end_ms(const crispasr_ultra_align_result* r, int i);
+CRISPASR_SESSION_API void crispasr_ultra_align_result_free(crispasr_ultra_align_result* r);
 CRISPASR_SESSION_API int crispasr_cache_ensure_file_abi(const char* filename, const char* url, int32_t quiet,
                                                         const char* cache_dir_override, char* out_buf, int32_t out_cap);
 CRISPASR_SESSION_API int crispasr_cache_dir_abi(const char* cache_dir_override, char* out_buf, int32_t out_cap);
@@ -449,6 +463,12 @@ CRISPASR_SESSION_API void crispasr_session_result_free(crispasr_session_result* 
 // values = full attention; INT_MIN,INT_MIN = clear (use the model default).
 // No-op for non-parakeet backends. Returns 0 on success.
 CRISPASR_SESSION_API int crispasr_session_set_parakeet_att_context(crispasr_session* s, int left, int right);
+// Audio context size (in 20ms frames, e.g. 1024; 0 = all/1500). Bounds Whisper
+// encoder evaluation context for batch and streaming decodes. Returns 0 on success.
+CRISPASR_SESSION_API int crispasr_session_set_audio_ctx(crispasr_session* s, int audio_ctx);
+// Strided window refresh interval for Hikari streaming (0 = exact sliding, K > 0 = strided).
+// Returns 0 on success.
+CRISPASR_SESSION_API int crispasr_session_set_hikari_refresh_stride(crispasr_session* s, int stride);
 // Set the active backend's companion codec/tokenizer model. For OmniVoice this
 // is its HiggsAudioV2 tokenizer; for Chatterbox it is S3Gen.
 CRISPASR_SESSION_API int crispasr_session_set_codec_path(crispasr_session* s, const char* path);
@@ -832,6 +852,15 @@ CRISPASR_SESSION_API int crispasr_session_set_min_speech_tokens(crispasr_session
 CRISPASR_SESSION_API int crispasr_session_set_length_scale(crispasr_session* s, float scale);
 CRISPASR_SESSION_API int crispasr_session_set_best_of(crispasr_session* s, int n);
 CRISPASR_SESSION_API int crispasr_session_set_max_new_tokens(crispasr_session* s, int n);
+// Auto-chunking controls for long audio (issue #574).
+// enabled: 1 = enable, 0 = disable, < 0 = reset to default / env var.
+// chunk_seconds: > 0 sets chunk window in seconds; <= 0 resets to default (30 s).
+CRISPASR_SESSION_API int crispasr_session_set_autochunk(crispasr_session* s, int enabled, int chunk_seconds);
+// Piece-proportional token budget for chunked audio (issue #574).
+// rate > 0: each piece gets max(minimum, round(rate * piece_duration_seconds)).
+// If an explicit flat cap was set via crispasr_session_set_max_new_tokens, it acts as an upper ceiling.
+// rate <= 0 disables dynamic token budgets.
+CRISPASR_SESSION_API int crispasr_session_set_max_new_tokens_per_second(crispasr_session* s, float rate, int minimum);
 CRISPASR_SESSION_API int crispasr_session_set_frequency_penalty(crispasr_session* s, float penalty);
 CRISPASR_SESSION_API int crispasr_session_set_beam_size(crispasr_session* s, int n);
 CRISPASR_SESSION_API int crispasr_session_set_return_logits(crispasr_session* s, int enable);

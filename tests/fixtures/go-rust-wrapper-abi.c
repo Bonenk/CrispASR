@@ -614,6 +614,12 @@ int crispasr_session_set_pcm_sample_rate(crispasr_session* s, int rate) {
 int crispasr_session_set_parakeet_att_context(crispasr_session* s, int l, int r) {
     return 0;
 }
+int crispasr_session_set_audio_ctx(crispasr_session* s, int audio_ctx) {
+    return 0;
+}
+int crispasr_session_set_hikari_refresh_stride(crispasr_session* s, int stride) {
+    return 0;
+}
 int crispasr_session_set_grammar_strict(crispasr_session* s, int v) {
     return 0;
 }
@@ -658,6 +664,12 @@ int crispasr_session_set_tts_seed(crispasr_session* s, uint64_t sd) {
     return 0;
 }
 int crispasr_session_set_max_new_tokens(crispasr_session* s, int n) {
+    return 0;
+}
+int crispasr_session_set_autochunk(crispasr_session* s, int en, int cs) {
+    return 0;
+}
+int crispasr_session_set_max_new_tokens_per_second(crispasr_session* s, float r, int m) {
     return 0;
 }
 int crispasr_session_set_frequency_penalty(crispasr_session* s, float p) {

@@ -50,11 +50,12 @@ can reduce speech quality.
 
 | Backend | Why pick it | Voice cloning | First-run download |
 |---|---|---|---|
-| **`melotts`** | Multilingual VITS2 (MeloTTS). 4 English speakers (US/BR/India/AU). 44.1 kHz output, ~102 MB GGUF. Neural G2P + CMU dict. BERT companion (Q4_K 52 MB) auto-downloads with `-m auto`; also via `--codec-model` or `CRISPASR_MELOTTS_BERT` env. | No (per-speaker ID) | ~154 MB via `-m auto` |
+| **`melotts`** | Multilingual VITS2 (MeloTTS). 4 English speakers (US/BR/India/AU). 44.1 kHz output, ~102 MB GGUF. Neural G2P + CMU dict. Qualified F16 BERT companion (238 MB, Apache-2.0) auto-downloads with `-m auto`; explicit companions via `--codec-model` or `CRISPASR_MELOTTS_BERT` env. | With an OpenVoice2 TCC companion and an authorized reference WAV | ~340 MB via `-m auto` (Melo + BERT; converter separate) |
 | [`piper`](#piper--community-voices) | Tiniest footprint (30 MB). rhasspy/piper VITS; 250+ community voices across 30+ languages. Built-in G2P (CMUdict + LTS rules) for English — no espeak-ng needed. Optional espeak-ng for other langs (loaded via dlopen). 22 kHz output. Use `--g2p-dict` to select dictionary source. | No (per-voice GGUF) | ~30 MB default via `-m auto`; other voices are manual downloads |
 | [`kokoro`](#kokoro--multilingual-smallest) | Smallest + fastest. 82 M-param StyleTTS2-derived model. Multilingual via built-in G2P or espeak-ng (dlopen/popen fallback). | No (preset voice packs) | Manual `wget` (no `-m auto`) |
 | [`qwen3-tts`](#qwen3-tts--voice-cloning-highest-fidelity) | Highest fidelity / strongest cloning. Speech-LLM (talker + code predictor + 12 Hz codec). Default voice auto-downloaded with `-m auto`; or supply your own WAV + ref-text. | Optional (auto default voice; or WAV + ref-text or baked voice GGUF) | ~1.3 GB via `-m auto` |
 | **`miotts`** | MioTTS-0.6B (Qwen3 LLM + MioCodec-v2). EN/JA. Single GGUF, model-derived output rate (44.1 kHz for MioCodec-v2; 24 kHz for legacy codecs). Codec-aware mixed quantization (LLM Q4_K + codec F16). | Preset embeddings via `--voice preset.emb.gguf` (required for intelligible speech) | ~793 MB Q8_0 + tokenizer via `-m auto`; 502 MB Q4_K also available |
+| **`arktts`** | Audio8-TTS-Realistic-0.6b (Edge0/Audio8-TTS). 28-layer Dual-AR backbone + 8-layer fast subnetwork predicting 10 acoustic codebooks, causal Snake + ConvNeXt vocoder producing 44.1 kHz audio. Chunked causal decoding bounds memory (<2.5 GB) for arbitrary durations. | Reference audio WAV (`--prompt ref.wav --context "ref text"`) | ~1.28 GB Q4_K / ~1.49 GB Q8_0 / ~1.88 GB F16 via `-m auto` |
 | **`moss-tts`** | MOSS-TTS-v1.5 (MossTTSDelay): Qwen3-8B backbone emitting 32 RVQ audio codebooks under a delay pattern, decoded by a 1.6B transformer codec. Needs the codec companion (`--codec-model`, or auto-downloaded/sibling). | Yes — `--voice ref.wav` (the codec encoder clones the reference speaker) | ~5 GB Q4_K backbone + ~3.5 GB F16 codec via `-m auto` |
 | **`moss-tts-local`** | MOSS-TTS-Local-Transformer-v1.5 (MossTTSLocal, 4B): Qwen3-4B backbone + a 1-layer local/depth transformer that autoregressively emits 12 RVQ codebooks per frame (RQ-Transformer; no delay pattern), decoded to 48 kHz stereo by MOSS-Audio-Tokenizer-v2 (downmixed to mono). Needs the codec companion (`--codec-model`, or auto-downloaded/sibling). | `--voice ref.wav --i-have-rights` (needs the encoder-carrying codec, `--codec-model moss-tts-local-v1.5-codec-enc.gguf`; the plain `-codec.gguf` is decode-only and falls back to the default voice) | ~9.1 GB F16 backbone + ~2.1 GB codec via `-m auto` (F16 is the reliable target; Q4_K long-form runs away) |
 | **`omnivoice`** | 600+ languages, selected with `-l` / `-tl` (or `"language"` on `/v1/audio/speech`) — see the language note below. Qwen3-0.6B backbone with masked iterative 8-codebook TTS (SoundStorm-style). Zero-shot voice cloning from reference audio. Supports finetunes (omnivoice-singing). | Yes (`--voice <wav> --ref-text "..."`) | ~1.2 GB F16 + ~400 MB tokenizer |
@@ -167,9 +168,9 @@ input rows/1210 code frames and WER0 through native DAC, original DAC and CLI.
 The other cache/sampler combinations fail this same control. These controls
 are not an accepted general recipe for the published model or `-m auto`.
 Additional texts/seeds are in validation; GPU/Q4 and performance are separate.
-[Results, complete public proofs and first-fork diagnosis](dia-cache-sampler-results-2026-10-16.md).
+[Results, complete public proofs and first-fork diagnosis](historical/dia-cache-sampler-results-2026-10-16.md).
 The public original dumper and text-only `crispasr-diff` route now cover the
-complete neural/codec stage map; [wiring proof](dia-reference-wire-composed-2026-10-16.json).
+complete neural/codec stage map; [wiring proof](historical/dia-reference-wire-composed-2026-10-16.json).
 
 ## dots.tts — voice cloning and performance
 
@@ -721,8 +722,8 @@ select CPU. The transformer currently builds flash-attention nodes directly;
 the generic flash flag is not a validated alternate-kernel benchmark control.
 
 The controlled model pins, complete build flags, per-run times and ASR receipts
-are in [the engine comparison](omnivoice-m1-comparison-2026-10-23.md) and
-[the generation/startup report](omnivoice-m1-startup-generation-2026-10-23.md).
+are in [the engine comparison](historical/omnivoice-m1-comparison-2026-10-23.md) and
+[the generation/startup report](historical/omnivoice-m1-startup-generation-2026-10-23.md).
 Warm model loads on the internal SSD settle near 0.5 seconds. Retain a Session
 for repeated calls. Precompiled Metal libraries use
 `-DGGML_METAL_EMBED_LIBRARY=OFF` with `ggml-metal-lib` built and the metallib
@@ -1339,6 +1340,37 @@ embedding publisher's license and personality-rights terms.
 | `CRISPASR_POCKET_MANUAL_MIMI` | unset | Force the CPU Mimi decoder path (bypass the ggml/GPU decode). |
 | `CRISPASR_POCKET_MANUAL_BACKBONE` | unset | Force the CPU FlowLM backbone path. |
 | `CRISPASR_POCKET_VULKAN_MIMI_MAX_FRAMES` | `120` | Vulkan-only guard (issue #256): fall back to the CPU Mimi decoder when a generation exceeds this many frames, avoiding the `maxComputeWorkGroupCount` abort on constrained iGPUs (e.g. AMD 780M / gfx1103). Set `<=0` to disable the guard and always attempt the GPU decode. No effect on non-Vulkan backends. |
+
+## Audio8-TTS (ArkTTS) — Dual-AR Multilingual TTS
+
+`arktts` ports the 600M parameter **Audio8-TTS-Realistic-0.6b** model (`Edge0/Audio8-TTS-Realistic-0.6b`).
+It pairs a 28-layer slow semantic transformer with an 8-layer fast acoustic subnetwork generating 10 codebooks per frame at 44.1 kHz, decoded through a causal neural vocoder (Snake activations + ConvNeXt blocks).
+
+```bash
+# Auto-downloads arktts-q4_k.gguf from registry:
+crispasr --backend arktts -m auto --tts "The quick brown fox jumps over the lazy dog." --tts-output speech.wav
+
+# Optional zero-shot voice cloning with prompt audio:
+crispasr --backend arktts -m auto --prompt reference.wav --context "transcript of reference" \
+  --tts "Synthesize speech in the cloned voice." --tts-output cloned.wav
+```
+
+### Quantization & Precision Details
+
+To avoid high-frequency acoustic noise and degradation:
+- Linear attention and FFN projection matrices are quantized to `Q4_K` or `Q8_0`.
+- 1D causal convolution kernels ($K \le 16$) and discrete acoustic centroids ($k=1024$) are preserved at `FP16`.
+- Verified at 1.000000 cosine parity on `crispasr-diff` across all 7 stages against PyTorch.
+
+### Long Audio & Memory Bounding
+
+Audio8-TTS outputs audio at 21.5 frames per second ($2048\times$ hop factor at 44.1 kHz).
+Monolithic vocoder evaluation expands activations by $2048\times$, requiring $>160$ GB for 3 minutes of audio.
+CrispASR implements **chunked causal vocoder decoding** with 4 frames of causal receptive field warm-up:
+- Decodes 8-frame blocks and overlaps 4 frames to preserve causal convolution context.
+- Peak RAM usage is strictly bounded under **2.5 GB** regardless of whether synthesizing 5 seconds or 2 hours.
+- Combined with the **FASTCONV $K=1$ bypass**, end-to-end CPU synthesis runs at ~190–215 ms per acoustic frame (~2× faster than PyTorch).
+
 
 ## VibeVoice — realtime streaming TTS
 
@@ -2430,7 +2462,7 @@ crispasr --backend supertonic -m auto --tts "Guten Tag, wie geht es dir?" \
 Dia cache precision checkpoint (2026-10-13): full F32 weights and F32 cross
 caches still reject the unchanged short seed-42 control through CLI and C ABI
 (empty transcript/WER 1), despite 40/40 canonical stage passes. No default or
-model pin was promoted; see [the complete OFF/ON/OFF receipt](dia-cross-cache-hosted-2026-10-13.json).
+model pin was promoted; see [the complete OFF/ON/OFF receipt](historical/dia-cross-cache-hosted-2026-10-13.json).
 
 
 Actual T4 CUDA cache controls (2026-10-13) are complete: all 120 canonical
@@ -2439,7 +2471,7 @@ replay stages pass with real scheduler splits and sampled process GPU memory
 transcripts/WER 1. F16 cache shares 353 original input steps; F32 shares 979
 and reaches the same step-978/head-2 divergence as CPU. OFF/repeat full arrays
 match exactly. These are correctness diagnostics, not accepted native speech
-or performance measurements. [Complete physical CUDA proof](dia-cuda-cache-physical-2026-10-13.json).
+or performance measurements. [Complete physical CUDA proof](historical/dia-cuda-cache-physical-2026-10-13.json).
 
 
 Actual T4 original-timescale OFF/ON/OFF control (2026-10-13) is complete
@@ -2453,7 +2485,7 @@ matches the CPU auxiliary model; complete physical audits and downloaded source
 files match their immutable controls. Nine TTS executions show actual CUDA
 splits and sampled allocation 8,528–8,734 MiB. This rejects the numerical
 candidate; it establishes no native speech, Q4 or speed acceptance.
-[Complete physical rotary proof](dia-original-rope-cuda-physical-2026-10-13.json).
+[Complete physical rotary proof](historical/dia-original-rope-cuda-physical-2026-10-13.json).
 
 
 The exact-shape output-head probe reproduces every retained native step-978
@@ -2463,7 +2495,7 @@ original-filter controls choose token 877 with original hidden states and 904
 with native hidden states. The cause at this boundary precedes the output
 head. This is isolated numerical evidence, not accepted speech or speed; the
 local original projection is not byte-identical to the hosted original one.
-[Projection audit](dia-head-projection-isolation-2026-10-13.json).
+[Projection audit](historical/dia-head-projection-isolation-2026-10-13.json).
 
 
 The learned final norm is byte-identical on retained original/native layer-17
@@ -2472,7 +2504,7 @@ captures also match exactly at four checkpoints, including step 978. Repeats
 and changed-feedback/scaled-output negatives pass. The remaining hidden
 variation is inside the decoder blocks or their attention inputs; these
 isolated controls do not accept native speech, Q4 or speed.
-[Norm/input audit](dia-norm-embedding-isolation-2026-10-13.json).
+[Norm/input audit](historical/dia-norm-embedding-isolation-2026-10-13.json).
 
 OpenVoice2 cloning reference/quality scope and reproducible per-stage validation
 are documented in [OpenVoice2 baking](openvoice2-baking.md). Native conversion
@@ -2480,7 +2512,7 @@ uses a raw reference clip; automatic upstream VAD/clip averaging is not implied.
 
 Fresh-reference encoder measurements, all five A/B modes, raw timings, memory
 costs and exact default code/PCM evidence are in the
-[encoder report](omnivoice-encoder-2026-10-23.md). On the measured M1, the
+[encoder report](historical/omnivoice-encoder-2026-10-23.md). On the measured M1, the
 low-memory CPU default cuts uncached encoding5–8%; cached reference requests
 already skip this stage. Explicitly set all five `ENCODER_*` switches to `0`
 for the pre-experiment encoder path. Full baking uses literal `2`; the remaining
@@ -2489,9 +2521,9 @@ switches use literal `0`/`1`. License acceptance and marking remain required.
 For explicit reproducible selection of the corrected GPU encoder, set both
 `CRISPASR_OMNIVOICE_ENCODER_HYBRID=1` and
 `CRISPASR_OMNIVOICE_ENCODER_SEMANTIC_F32=1`. The
-[semantic precision audit](omnivoice-semantic-precision-2026-10-23.md) records
+[semantic precision audit](historical/omnivoice-semantic-precision-2026-10-23.md) records
 boundary isolation, seven reference clips, exact-code/PCM checks and
 paired timings. Following listening approval, the eligible macOS Metal profile now selects
 this path by default; explicit precision `0` retains the original numerical
-A/B control. See the [default promotion](omnivoice-metal-defaults-2026-10-23.md)
+A/B control. See the [default promotion](historical/omnivoice-metal-defaults-2026-10-23.md)
 for eligibility, rollback, startup/memory measurements and CPU recovery.

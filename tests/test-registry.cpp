@@ -27,6 +27,84 @@ TEST_CASE("registry: lookup unknown backend returns false", "[unit][registry]") 
     REQUIRE_FALSE(found);
 }
 
+TEST_CASE("registry: Qwen3 Ultra aligner resolves the pinned F16 and keeps the aligner filename", "[unit][registry]") {
+    CrispasrRegistryEntry entry;
+    REQUIRE(crispasr_registry_lookup("qwen3-forced-aligner-ultra", entry));
+    REQUIRE(entry.filename == "qwen3-forced-aligner-ultra-f16.gguf");
+    REQUIRE(entry.url == "https://huggingface.co/cstr/qwen3-forced-aligner-ultra-GGUF/resolve/"
+                         "992f8360e1e99cc5dae6bb162c530cd927e14a30/qwen3-forced-aligner-ultra-f16.gguf");
+    // The aligner dispatch keys on "forced-aligner" in the filename.
+    REQUIRE(entry.filename.find("forced-aligner") != std::string::npos);
+}
+
+TEST_CASE("registry: Nemotron defaults only to the pinned qualified F16", "[unit][registry][nemotron]") {
+    CrispasrRegistryEntry entry;
+    REQUIRE(crispasr_registry_lookup("nemotron", entry));
+    REQUIRE(entry.filename == "nemotron-3.5-asr-streaming-0.6b-f16.gguf");
+    REQUIRE(entry.url == "https://huggingface.co/cstr/nemotron-3.5-asr-streaming-GGUF/resolve/"
+                         "bbd95a9ca5fa0dfca3312a122dfc45a2b578b9c2/nemotron-3.5-asr-streaming-0.6b-f16.gguf");
+    REQUIRE(entry.approx_size == "~1.3 GB");
+    REQUIRE(entry.license == "OpenMDW-1.1");
+    REQUIRE(crispasr_registry_lookup("nemotron", entry, "f16"));
+    REQUIRE(entry.filename == "nemotron-3.5-asr-streaming-0.6b-f16.gguf");
+    for (const char* quant : {"q4_k", "q8_0", "q6_k", "bf16", "f32"}) {
+        REQUIRE_FALSE(crispasr_registry_lookup("nemotron", entry, quant));
+        REQUIRE_FALSE(crispasr_registry_lookup_by_filename("nemotron-3.5-asr-streaming-0.6b-f16.gguf", entry, quant));
+        REQUIRE_FALSE(crispasr_registry_lookup_by_filename(
+            std::string("nemotron-3.5-asr-streaming-0.6b-") + quant + ".gguf", entry));
+    }
+}
+
+TEST_CASE("registry: Nemotron default retains full OpenMDW terms and origin", "[unit][registry][nemotron]") {
+    CrispasrRegistryBundle bundle;
+    REQUIRE(crispasr_registry_default_bundle("nemotron", bundle));
+    REQUIRE(bundle.license == "OpenMDW-1.1");
+    REQUIRE_FALSE(bundle.requires_license_acceptance);
+    REQUIRE(bundle.artifacts.size() == 3);
+    REQUIRE(bundle.artifacts[0].filename == "nemotron-3.5-asr-streaming-0.6b-f16.gguf");
+    REQUIRE(bundle.artifacts[0].kind == CrispasrRegistryArtifactKind::Primary);
+    const char* names[] = {"LICENSE-OpenMDW-1.1.txt", "NOTICE.txt"};
+    for (size_t i = 1; i < bundle.artifacts.size(); ++i) {
+        REQUIRE(bundle.artifacts[i].kind == CrispasrRegistryArtifactKind::Extra);
+        REQUIRE(bundle.artifacts[i].filename == std::string("nemotron-3.5-asr-streaming-0.6b/") + names[i - 1]);
+        REQUIRE(bundle.artifacts[i].url ==
+                std::string("https://raw.githubusercontent.com/CrispStrobe/CrispASR/"
+                            "102cd6bfc233c3d5d211966718d3de0e4401f836/docs/nemotron-model-notices/") +
+                    names[i - 1]);
+    }
+}
+
+TEST_CASE("resolver: Nemotron Q4 cache and filenames cannot substitute for the F16 default",
+          "[unit][registry][nemotron]") {
+    const std::filesystem::path cache = "test-registry-nemotron-cache";
+    const std::string prefix = "nemotron-3.5-asr-streaming-0.6b-";
+    const std::string f16 = prefix + "f16.gguf", q4 = prefix + "q4_k.gguf";
+    std::filesystem::create_directories(cache);
+    {
+        std::ofstream fixture(cache / q4, std::ios::binary);
+        fixture << "existing explicitly selected diagnostic model fixture";
+    }
+    CrispasrRegistryEntry entry;
+    REQUIRE(crispasr_registry_lookup("nemotron", entry));
+    REQUIRE(entry.filename == f16);
+    CHECK_FALSE(crispasr_find_cached_model(entry, cache.string()));
+    CHECK(crispasr_resolve_model(q4, "nemotron", true, cache.string(), false) == (cache / q4).string());
+    std::filesystem::remove(cache / q4);
+    {
+        std::ofstream fixture(cache / f16, std::ios::binary);
+        fixture << "qualified default identity fixture";
+    }
+    REQUIRE(crispasr_find_cached_model(entry, cache.string()));
+    CHECK(entry.filename == f16);
+    for (const char* quant : {"q4_k", "q8_0", "q6_k"}) {
+        const std::string requested = prefix + quant + ".gguf";
+        CHECK(crispasr_resolve_model(requested, "nemotron", true, cache.string(), false) == requested);
+        CHECK_FALSE(crispasr_find_cached_model(entry, cache.string(), quant));
+    }
+    CHECK(crispasr_resolve_model(f16, "nemotron", true, cache.string(), false) == (cache / f16).string());
+    std::filesystem::remove_all(cache);
+}
+
 TEST_CASE("registry: Phonon-2 selects Q8 and resolves alternate GGUF quants", "[unit][registry]") {
     CrispasrRegistryEntry e;
     REQUIRE(crispasr_registry_lookup("phonon2", e));
@@ -42,6 +120,27 @@ TEST_CASE("registry: Phonon-2 selects Q8 and resolves alternate GGUF quants", "[
     REQUIRE(e.filename == "phonon2-q4_k.gguf");
     REQUIRE(crispasr_registry_lookup_by_filename("phonon2-q8_0.gguf", e));
     REQUIRE(e.backend == "phonon2");
+}
+
+TEST_CASE("registry: mini-bs-roformer defaults to Q8_0 and resolves qualified quants", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("mini-bs-roformer", e));
+    REQUIRE(e.filename == "mini-bs-roformer-q8_0.gguf");
+    REQUIRE(e.approx_size == "~50 MB");
+    REQUIRE(e.license == "MIT");
+    REQUIRE(crispasr_registry_lookup("mini-bs-roformer", e, "q4_k"));
+    REQUIRE(e.filename == "mini-bs-roformer-q4_k.gguf");
+    REQUIRE(e.approx_size == "~37 MB");
+    REQUIRE(crispasr_registry_lookup("mini-bs-roformer", e, "f16"));
+    REQUIRE(e.filename == "mini-bs-roformer-f16.gguf");
+    REQUIRE(e.approx_size == "~88 MB");
+    REQUIRE_FALSE(crispasr_registry_lookup("mini-bs-roformer", e, "q5_0"));
+    REQUIRE(crispasr_registry_lookup_by_filename("mini-bs-roformer-q8_0.gguf", e));
+    REQUIRE(e.backend == "mini-bs-roformer");
+    REQUIRE(crispasr_registry_lookup_by_filename("mini-bs-roformer-q4_k.gguf", e));
+    REQUIRE(e.backend == "mini-bs-roformer");
+    REQUIRE(crispasr_registry_lookup_by_filename("mini-bs-roformer-f16.gguf", e));
+    REQUIRE(e.backend == "mini-bs-roformer");
 }
 
 TEST_CASE("registry: default bundle reports the exact canonical artifacts", "[unit][registry]") {
@@ -178,6 +277,19 @@ TEST_CASE("registry: default bundle rejects unknown backends", "[unit][registry]
     REQUIRE_FALSE(crispasr_registry_default_bundle("nonexistent-backend-xyz", bundle));
 }
 
+TEST_CASE("registry: Melo V2 bundle uses the qualified discoverable BERT companion", "[unit][registry]") {
+    CrispasrRegistryBundle bundle;
+    REQUIRE(crispasr_registry_default_bundle("melotts", bundle));
+    REQUIRE_FALSE(bundle.requires_license_acceptance);
+    REQUIRE(bundle.license.find("Apache-2.0") != std::string::npos);
+    REQUIRE(bundle.artifacts.size() == 2);
+    REQUIRE(bundle.artifacts[0].filename == "melotts-en-v2-f16.gguf");
+    REQUIRE(bundle.artifacts[1].filename == "bert-base-uncased.gguf");
+    for (const auto& artifact : bundle.artifacts) {
+        REQUIRE(artifact.url.find("/resolve/35522347b1bed9a913d6894803c5cab929ae42a5/") != std::string::npos);
+    }
+}
+
 TEST_CASE("registry: every default bundle starts with its lookup result", "[unit][registry]") {
     for (int i = 0; i < crispasr_registry_count(); ++i) {
         CrispasrRegistryEntry entry;
@@ -210,6 +322,25 @@ TEST_CASE("registry: parakeet entry has correct filename", "[unit][registry]") {
     bool found = crispasr_registry_lookup("parakeet", e);
     REQUIRE(found);
     REQUIRE(std::string(e.filename).find("parakeet") != std::string::npos);
+}
+
+TEST_CASE("registry: haas-ja has entry (#561)", "[unit][registry]") {
+    CrispasrRegistryEntry e;
+    REQUIRE(crispasr_registry_lookup("haas", e));
+    REQUIRE(std::string(e.filename) == "haas-ja-v1.0-q8_0.gguf");
+    REQUIRE(crispasr_registry_lookup("haas-ja", e));
+    REQUIRE(std::string(e.filename) == "haas-ja-v1.0-q8_0.gguf");
+    REQUIRE(crispasr_registry_lookup("haas-ja", e, "q4_k"));
+    REQUIRE(std::string(e.filename) == "haas-ja-v1.0-q4_k.gguf");
+    REQUIRE(crispasr_registry_lookup("haas-ja", e, "f16"));
+    REQUIRE(std::string(e.filename) == "haas-ja-v1.0-f16.gguf");
+    for (const char* alias : {"haas-asr", "haas_asr", "haas_ja"}) {
+        INFO(alias);
+        REQUIRE(crispasr_registry_lookup(alias, e));
+        REQUIRE(e.filename == "haas-ja-v1.0-q8_0.gguf");
+        REQUIRE(crispasr_registry_lookup(alias, e, "q4_k"));
+        REQUIRE(e.filename == "haas-ja-v1.0-q4_k.gguf");
+    }
 }
 
 TEST_CASE("registry: mimo-asr has entry (added in #63)", "[unit][registry]") {
@@ -563,6 +694,11 @@ TEST_CASE("registry: fill with preferred quant does not crash on any entry (#152
         crispasr_registry_get_at(i, e);
         CrispasrRegistryEntry eq;
         const bool found = crispasr_registry_lookup(e.backend, eq, "q4_k");
+        if (e.backend == "nemotron") {
+            // Only F16 is qualified; manufacturing a Q4 download is rejected.
+            REQUIRE_FALSE(found);
+            continue;
+        }
         REQUIRE(found);
         REQUIRE(!eq.backend.empty());
         REQUIRE(!eq.filename.empty());
