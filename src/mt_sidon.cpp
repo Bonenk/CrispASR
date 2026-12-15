@@ -155,6 +155,50 @@ bool separate_windows(mt_sidon_context* ctx, const std::vector<float>& input, in
 
     const int window = (int)(plan::k_window_s * plan::k_frames_per_second);
     const std::vector<int> starts = plan::plan_windows(total, window, window);
+    const auto slice_fit = [](const std::vector<float>& a, int start, int frames) {
+        std::vector<float> out((size_t)frames, 0.0f);
+        for (int t = 0; t < frames; t++) {
+            const int i = start + t;
+            if (i >= 0 && i < (int)a.size())
+                out[(size_t)t] = a[(size_t)i];
+        }
+        return out;
+    };
+    const auto env_threshold = [](const char* name, float fallback) {
+        float thr = fallback;
+        if (const char* e = std::getenv(name); e && e[0]) {
+            char* end = nullptr;
+            const float v = std::strtof(e, &end);
+            if (end != e && v > 0.0f && v < 1.0f)
+                thr = v;
+        }
+        return thr;
+    };
+    const float target_thr = env_threshold("CRISPASR_MTSIDON_TARGET_THRESHOLD", 0.5f);
+    const float background_thr = env_threshold("CRISPASR_MTSIDON_BACKGROUND_THRESHOLD", 0.5f);
+    if (ctx->params.verbosity >= 1)
+        std::fprintf(stderr, "mtsidon: window activity thresholds target=%.2f background=%.2f\n", target_thr,
+                     background_thr);
+    const auto bin = [](const std::vector<float>& a, float thr) {
+        std::vector<float> out(a.size());
+        for (size_t i = 0; i < a.size(); i++)
+            out[i] = a[i] > thr ? 1.0f : 0.0f;
+        return out;
+    };
+    const auto active_s = [](const std::vector<float>& a, float thr) {
+        int n = 0;
+        for (float v : a)
+            n += v > thr;
+        return (float)n / plan::k_frames_per_second;
+    };
+    const auto overlap = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double s = 0.0;
+        const size_t n = std::min(a.size(), b.size());
+        for (size_t i = 0; i < n; i++)
+            s += std::min(a[i], b[i]);
+        return s;
+    };
+
     std::vector<plan::Window> windows;
     for (size_t k = 0; k < starts.size(); k++) {
         plan::Window w;
@@ -168,13 +212,104 @@ bool separate_windows(mt_sidon_context* ctx, const std::vector<float>& input, in
         const std::vector<float> feats = sidon_mt_features(ctx->sidon, piece16.data(), (int)piece16.size(), &w.frames);
         if (feats.empty() || w.frames <= 0)
             return false;
-        const int p0 = std::min(probs.t, w.start * 2), p1 = std::min(probs.t, p0 + window * 2);
-        const plan::Activity local = plan::at_frames(probs.p.data() + (size_t)p0 * probs.n_spk, p1 - p0, probs.n_spk);
+
+        // Offline Sortformer on this 30 s window only (single-pass mode): long
+        // recording state and cache drift otherwise attenuate/leak speaker
+        // activity in the final windows of a long file.
+        std::vector<float> diar16 = piece16;
+        plan::scale_peak(diar16);
+        Probs win_probs;
         std::vector<plan::Speaker> active;
-        for (plan::Speaker& s : plan::detected(local, w.frames)) {
-            if (!allowed[(size_t)s.channel])
-                continue;
-            active.push_back(std::move(s));
+        if (diarize(ctx, diar16, /*single_pass=*/true, win_probs)) {
+            const plan::Activity local = plan::at_frames(win_probs.p.data(), win_probs.t, win_probs.n_spk);
+            const int nl = win_probs.n_spk;
+            // Global probability slices over this window: used only to give the
+            // local channels the recording-wide speaker id they correspond to.
+            std::vector<std::vector<float>> gsoft((size_t)probs.n_spk);
+            for (int g = 0; g < probs.n_spk; g++)
+                gsoft[(size_t)g] = slice_fit(act[(size_t)g], w.start, w.frames);
+            std::vector<std::vector<float>> lsoft((size_t)nl), lbin((size_t)nl), bbin((size_t)nl);
+            for (int l = 0; l < nl; l++) {
+                lsoft[(size_t)l] = plan::fit_frames(local[(size_t)l], w.frames);
+                lbin[(size_t)l] = bin(lsoft[(size_t)l], target_thr);
+                bbin[(size_t)l] = bin(lsoft[(size_t)l], background_thr);
+            }
+            // Map every local diarizer channel to its best global speaker channel.
+            // Channels that split one speaker in the window both map to that
+            // speaker, so their activity is unioned below instead of creating a
+            // duplicate track or leaking into another speaker's background.
+            std::vector<int> l2g((size_t)nl, -1);
+            for (int l = 0; l < nl; l++) {
+                bool any = false;
+                for (float v : lbin[(size_t)l])
+                    if (v > 0.5f) {
+                        any = true;
+                        break;
+                    }
+                if (!any)
+                    continue;
+                double best = 0.0;
+                int bg = -1;
+                for (int g = 0; g < probs.n_spk; g++) {
+                    if (!allowed[(size_t)g])
+                        continue;
+                    const double sc = overlap(lsoft[(size_t)l], gsoft[(size_t)g]);
+                    if (sc > best) {
+                        best = sc;
+                        bg = g;
+                    }
+                }
+                l2g[(size_t)l] = bg;
+            }
+            std::vector<char> is_target((size_t)probs.n_spk, 0);
+            std::vector<int> globals;
+            for (int l = 0; l < nl; l++) {
+                const int g = l2g[(size_t)l];
+                if (g >= 0 && active_s(lsoft[(size_t)l], target_thr) >= plan::k_min_speech_s &&
+                    !is_target[(size_t)g]) {
+                    is_target[(size_t)g] = 1;
+                    globals.push_back(g);
+                }
+            }
+            std::vector<std::vector<float>> tgt((size_t)probs.n_spk);
+            for (int g : globals)
+                tgt[(size_t)g].assign((size_t)w.frames, 0.0f);
+            for (int l = 0; l < nl; l++) {
+                const int g = l2g[(size_t)l];
+                if (g < 0 || !is_target[(size_t)g])
+                    continue;
+                for (int t = 0; t < w.frames; t++)
+                    tgt[(size_t)g][(size_t)t] = std::max(tgt[(size_t)g][(size_t)t], lbin[(size_t)l][(size_t)t]);
+            }
+            // Hard 0/1 masks stop another channel's small soft leakage from
+            // suppressing (attenuating) the target speaker in the encoder.
+            for (int g : globals) {
+                std::vector<float> bgm((size_t)w.frames, 0.0f);
+                for (int l = 0; l < nl; l++) {
+                    if (l2g[(size_t)l] == g)
+                        continue;
+                    for (int t = 0; t < w.frames; t++)
+                        bgm[(size_t)t] = std::max(bgm[(size_t)t], bbin[(size_t)l][(size_t)t]);
+                }
+                plan::Speaker s;
+                s.channel = g;
+                s.target = std::move(tgt[(size_t)g]);
+                s.background = std::move(bgm);
+                s.seconds = plan::active_seconds(s.target);
+                active.push_back(std::move(s));
+            }
+            std::sort(active.begin(), active.end(), [](const plan::Speaker& x, const plan::Speaker& y) {
+                return x.channel < y.channel;
+            });
+        } else {
+            // Fallback to the previous whole-recording probabilities if the
+            // per-window diarizer pass fails.
+            const int p0 = std::min(probs.t, w.start * 2), p1 = std::min(probs.t, p0 + window * 2);
+            const plan::Activity local =
+                plan::at_frames(probs.p.data() + (size_t)p0 * probs.n_spk, p1 - p0, probs.n_spk);
+            for (plan::Speaker& s : plan::detected(local, w.frames))
+                if (allowed[(size_t)s.channel])
+                    active.push_back(std::move(s));
         }
         bool resolved = false;
         if (ctx->params.batch_speakers && active.size() > 1) {
@@ -244,7 +379,6 @@ bool separate_windows(mt_sidon_context* ctx, const std::vector<float>& input, in
     }
     return true;
 }
-
 std::string default_diarizer(const char* model_path) {
     if (const char* e = crispasr_env::get("CRISPASR_MTSIDON_DIARIZER"); e && e[0])
         return e;
