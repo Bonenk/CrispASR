@@ -844,6 +844,19 @@ voice_isolator_context* voice_isolator_init_from_file(const char* path, voice_is
                                 : core_gguf::load_weights_fit(path, m->backend, m->cpu, "voice_isolator", m->weights);
         if (!loaded)
             throw std::runtime_error("weight load failed");
+        // Mark the loaded weights as WEIGHTS buffers so the ggml scheduler's
+        // weight-affinity pass can keep weightless ops (LayerNorm etc.) on the
+        // backend of the weights that follow them. With the default USAGE_ANY
+        // the scheduler skips every weight node, so input-adjacent ops such as
+        // the per-band encoder/decoder LayerNorms land on the CPU, creating a
+        // CPU<->GPU split for each band on every chunk.
+        if (m->weights.buf)
+            ggml_backend_buffer_set_usage(m->weights.buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        if (m->weights.buf_cpu)
+            ggml_backend_buffer_set_usage(m->weights.buf_cpu, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (ggml_backend_buffer_t b : m->weights.split_bufs)
+            if (b)
+                ggml_backend_buffer_set_usage(b, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         bind_weights(*m);
         for (auto& kv : m->weights.tensors) {
             if (kv.second->type != GGML_TYPE_F32) {
